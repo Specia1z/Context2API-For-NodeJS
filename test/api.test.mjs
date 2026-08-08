@@ -486,6 +486,83 @@ describe("runtime settings", () => {
     } finally { clean(); }
   });
 
+  /**
+   * Regression: only the mail/registrar/cache sections were persisted. The
+   * WebUI also edits the autofill policy and the proxy toggle, but those went
+   * through Autofiller#setConfig / ProxyPool#setEnabled, which assign a field
+   * and nothing else — so every change was silently lost on restart and the
+   * pool reverted to the .env defaults. `enabled` reverting to false is the
+   * damaging one: automation just stops, with the UI having reported success.
+   */
+  test("autofill policy and proxy toggle survive a restart", async () => {
+    const cfg = structuredClone(baseConfig);
+    cfg.pool.dbPath = "data/test-autofill.db";
+    cfg.pool.creditRefreshMin = 0;
+    cfg.pool.reviveMin = 0;
+    cfg.proxy.checkIntervalMin = 0;
+    cfg.autofill.enabled = false; // .env default we must prove we overrode
+    const { rmSync } = await import("node:fs");
+    const clean = () => ["", "-wal", "-shm"].forEach((x) =>
+      rmSync(cfg.pool.dbPath + x, { force: true }));
+    clean();
+    try {
+      const a = new PoolService(cfg);
+      a.saveAutofill({
+        enabled: true, minCredits: 7777, targetCredits: 33333,
+        dailyCap: 42, maxPerRun: 7, window: "01:00-07:00",
+      });
+      a.saveProxyEnabled(true);
+      await a.stop();
+
+      const b = new PoolService(cfg);
+      const s = b.autofill.status();
+      assert.equal(s.enabled, true, "autofill 开关未持久化");
+      assert.strictEqual(s.minCredits, 7777);
+      assert.strictEqual(s.targetCredits, 33333);
+      assert.strictEqual(s.dailyCap, 42);
+      assert.strictEqual(s.maxPerRun, 7);
+      assert.equal(b.proxies.enabled, true, "代理开关未持久化");
+      await b.stop();
+    } finally { clean(); }
+  });
+
+  /**
+   * The window is stored as a string but held as a parsed {ok,start,end,raw}
+   * object. Assigning the raw string onto the config left `ok` undefined, and
+   * inWindow() treats a falsy `ok` as "no window" — so the schedule silently
+   * stopped applying while the UI still displayed it.
+   */
+  test("autofill window round-trips as a parsed window, not a string", async () => {
+    const cfg = structuredClone(baseConfig);
+    cfg.pool.dbPath = "data/test-window.db";
+    cfg.pool.creditRefreshMin = 0;
+    cfg.pool.reviveMin = 0;
+    cfg.proxy.checkIntervalMin = 0;
+    const { rmSync } = await import("node:fs");
+    const clean = () => ["", "-wal", "-shm"].forEach((x) =>
+      rmSync(cfg.pool.dbPath + x, { force: true }));
+    clean();
+    try {
+      const a = new PoolService(cfg);
+      a.saveAutofill({ enabled: true, window: "01:00-07:00" });
+      // In-memory shape must already be parsed, not the raw string.
+      assert.equal(typeof a.settings.autofill.window, "object");
+      assert.equal(a.settings.autofill.window.ok, true);
+      await a.stop();
+
+      const b = new PoolService(cfg);
+      const w = b.settings.autofill.window;
+      assert.equal(typeof w, "object", "重载后 window 退化为字符串，时段限制会失效");
+      assert.equal(w.ok, true);
+      assert.equal(w.raw, "01:00-07:00");
+      assert.strictEqual(w.start, 60);   // 01:00
+      assert.strictEqual(w.end, 420);    // 07:00
+      // The API surface still reports the human-readable form.
+      assert.equal(b.autofill.status().window, "01:00-07:00");
+      await b.stop();
+    } finally { clean(); }
+  });
+
   test("register is gated on the LIVE provider, not boot config", async () => {
     const t = await boot({ withMail: false });
     try {

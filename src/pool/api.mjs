@@ -360,7 +360,9 @@ export function createPoolRouter(ctx) {
     const { urls, enabled } = req.body ?? {};
     try {
       if (Array.isArray(urls)) proxies.replaceAll(urls);
-      if (typeof enabled === "boolean") proxies.setEnabled(enabled);
+      // Through the service so the toggle is written to the DB — a bare
+      // proxies.setEnabled() only flips a field and is lost on restart.
+      if (typeof enabled === "boolean") service.saveProxyEnabled(enabled);
     } catch (err) {
       return res.status(400).json({ error: err.message });
     }
@@ -405,8 +407,8 @@ export function createPoolRouter(ctx) {
         error: `targetCredits (${next.targetCredits}) 必须大于 minCredits (${next.minCredits})，否则会反复抖动`,
       });
     }
-    autofill.setConfig(next);
-    res.json(autofill.status());
+    // Persisted via the service; setConfig alone is in-memory only.
+    res.json(service.saveAutofill(next));
   });
 
   // ---------- diagnostics ----------

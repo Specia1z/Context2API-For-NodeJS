@@ -92,26 +92,38 @@ function list(key, def = []) {
  * Parse an "HH:MM-HH:MM" off-peak window. Empty = always allowed.
  * Ranges may wrap midnight ("23:00-06:00").
  */
-function timeWindow(key) {
-  const v = raw(key);
-  if (!v) return { ok: false, start: 0, end: 0, raw: "" };
-  const m = /^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/.exec(v.trim());
-  if (!m) {
-    errors.push(`${key}="${v}" 格式应为 HH:MM-HH:MM`);
-    return { ok: false, start: 0, end: 0, raw: "" };
-  }
+const EMPTY_WINDOW = { ok: false, start: 0, end: 0, raw: "" };
+
+/**
+ * Parse an "HH:MM-HH:MM" string into the window shape `inWindow` expects.
+ *
+ * Exported because the value can arrive at runtime as well as from .env: the
+ * WebUI posts a plain string to PUT /api/autofill. Assigning that string
+ * straight onto the config produced an object-shaped field holding a string,
+ * and since `inWindow` tests `w?.ok`, an undefined `ok` reads as "no window"
+ * — the time restriction silently stopped applying while the UI still showed
+ * it as set. Returns `{ ok:false }` for anything unparseable, which means
+ * "always allowed" rather than "never".
+ */
+export function parseTimeWindow(value) {
+  const v = typeof value === "string" ? value.trim() : "";
+  if (!v) return { ...EMPTY_WINDOW };
+  const m = /^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/.exec(v);
+  if (!m) return { ...EMPTY_WINDOW };
   const [sh, sm, eh, em] = m.slice(1).map(Number);
-  if (sh > 23 || eh > 23 || sm > 59 || em > 59) {
-    errors.push(`${key}="${v}" 含非法时间`);
-    return { ok: false, start: 0, end: 0, raw: "" };
-  }
+  if (sh > 23 || eh > 23 || sm > 59 || em > 59) return { ...EMPTY_WINDOW };
   const start = sh * 60 + sm;
   const end = eh * 60 + em;
-  if (start === end) {
-    errors.push(`${key}="${v}" 起止时间相同`);
-    return { ok: false, start: 0, end: 0, raw: "" };
-  }
-  return { ok: true, start, end, raw: v.trim() };
+  if (start === end) return { ...EMPTY_WINDOW };
+  return { ok: true, start, end, raw: v };
+}
+
+function timeWindow(key) {
+  const v = raw(key);
+  if (!v) return { ...EMPTY_WINDOW };
+  const parsed = parseTimeWindow(v);
+  if (!parsed.ok) errors.push(`${key}="${v}" 格式应为 HH:MM-HH:MM（且起止不同、时间合法）`);
+  return parsed;
 }
 
 /** Is `date` inside the window? Handles ranges that wrap midnight. */

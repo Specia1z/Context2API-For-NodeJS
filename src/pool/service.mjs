@@ -21,6 +21,7 @@ import { createPoolRouter } from "./api.mjs";
 import { shutdown as powShutdown } from "./pow.mjs";
 import { createLogger } from "../core/logger.mjs";
 import { getCacheSettings, setCacheSettings } from "../config.mjs";
+import { parseTimeWindow } from "../core/config.mjs";
 
 const log = createLogger("pool");
 
@@ -36,6 +37,17 @@ const SETTING_KEYS = [
   // itself (src/config.mjs) remains the source of truth at request time.
   "relay.cache.mode", "relay.cache.ttlStable", "relay.cache.ttlTail",
   "relay.cache.autoTtl",
+  // Autofill policy. The WebUI writes these through PUT /api/autofill, which
+  // used to call Autofiller#setConfig — an in-memory assignment only, so every
+  // change was silently lost on restart and the pool quietly reverted to the
+  // .env defaults (enabled=false being the one that actually hurts: automation
+  // just stops).
+  "autofill.enabled", "autofill.minCredits", "autofill.targetCredits",
+  "autofill.dailyCap", "autofill.maxPerRun", "autofill.window",
+  // Proxy rotation on/off. Same problem: ProxyPool#setEnabled only flipped a
+  // field. The proxy LIST is already persisted (it lives in the proxies table);
+  // only this toggle was volatile.
+  "proxy.enabled",
 ];
 
 export class PoolService {
@@ -79,10 +91,17 @@ export class PoolService {
     // request); this node is only the persistence mirror, seeded from the live
     // values so #loadPersistedSettings can type-coerce against them.
     this.settings.relay = { cache: getCacheSettings() };
+    // Autofill + proxy toggle: seeded from .env so the loader has a typed
+    // shape to coerce against, then overridden by anything in the DB.
+    this.settings.autofill = { ...config.autofill };
+    this.settings.proxy = { enabled: config.proxy.enabled };
     this.#loadPersistedSettings();
     // Hand whatever the DB overrode back to the relay — otherwise a mode chosen
     // in the UI would be forgotten on restart.
     setCacheSettings(this.settings.relay.cache);
+    // The proxy pool was constructed above from the .env value, so a persisted
+    // toggle has to be applied to the live object after loading.
+    this.proxies.setEnabled(this.settings.proxy.enabled);
 
     // Mail is optional: the pool still serves keys and refreshes credits
     // without it; only registration needs a mailbox source.
@@ -103,7 +122,44 @@ export class PoolService {
     };
 
     this.jobs = new JobRunner(this.deps);
-    this.autofill = new Autofiller({ store: this.store, jobs: this.jobs }, config.autofill);
+    // Built from the merged settings, not raw config.autofill, so a policy
+    // saved in the UI is in force from the first tick after a restart.
+    this.autofill = new Autofiller({ store: this.store, jobs: this.jobs }, this.settings.autofill);
+  }
+
+  /**
+   * Persist an autofill policy and apply it to the live Autofiller.
+   *
+   * Routed through here rather than calling Autofiller#setConfig directly from
+   * the API layer: setConfig only assigns a field, which is why every change
+   * used to vanish on restart.
+   */
+  saveAutofill(cfg) {
+    const next = { ...this.settings.autofill, ...cfg };
+    // `window` arrives from the UI as a plain "HH:MM-HH:MM" string but must be
+    // held as the parsed {ok,start,end,raw} shape — inWindow() checks `.ok`, so
+    // a bare string reads as "no window" and silently disables the schedule.
+    if (cfg.window !== undefined) {
+      next.window = typeof cfg.window === "string" ? parseTimeWindow(cfg.window) : cfg.window;
+    }
+    this.settings.autofill = next;
+
+    for (const k of ["enabled", "minCredits", "targetCredits", "dailyCap", "maxPerRun"]) {
+      if (next[k] !== undefined) this.store.setSetting(`cfg.autofill.${k}`, String(next[k]));
+    }
+    // Stored as the raw string so the DB stays human-readable and reloads
+    // through the same parser.
+    this.store.setSetting("cfg.autofill.window", next.window?.raw ?? "");
+
+    this.autofill.setConfig(next);
+    return this.autofill.status();
+  }
+
+  /** Persist the proxy-rotation toggle and apply it to the live pool. */
+  saveProxyEnabled(on) {
+    this.settings.proxy.enabled = !!on;
+    this.store.setSetting("cfg.proxy.enabled", String(!!on));
+    this.proxies.setEnabled(!!on);
   }
 
   /**
@@ -123,7 +179,13 @@ export class PoolService {
       const current = node[leaf];
       // Coerce back to the type the config loader produced, so a stored "3"
       // does not silently become the string "3" for a numeric setting.
-      if (typeof current === "number") {
+      //
+      // The autofill window is the one field stored as a string but held as a
+      // parsed object; run it back through the same parser rather than letting
+      // the generic string branch overwrite the object with text.
+      if (path === "autofill.window") {
+        node[leaf] = parseTimeWindow(raw);
+      } else if (typeof current === "number") {
         const n = Number(raw);
         if (Number.isFinite(n)) node[leaf] = n;
       } else if (typeof current === "boolean") {
