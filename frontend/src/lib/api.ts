@@ -249,7 +249,14 @@ export const api = {
   // relay-side
   relayHealth: () => get<RelayHealth>("/health"),
   relayUsage: () => get<RelayUsage>("/v1/usage"),
-  models: () => get<{ data: Array<{ id: string; owned_by?: string }> }>("/v1/models"),
+  /**
+   * Mirrors what src/gateway.mjs#toOpenAIModel emits. `type` is the upstream
+   * modelType ("language" | "embedding" | "image" | "video" | "speech" |
+   * "transcription" | "reranking") and matters: only language models can serve
+   * /v1/chat/completions, and the catalog is roughly a third non-language.
+   */
+  models: () =>
+    get<{ data: Array<{ id: string; owned_by?: string; name?: string; type?: string }> }>("/v1/models"),
   chat: (body: unknown) => post<any>("/v1/chat/completions", body),
 };
 
