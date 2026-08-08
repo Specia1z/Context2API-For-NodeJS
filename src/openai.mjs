@@ -216,7 +216,8 @@ async function handleOpenAISync(_req, res, model, genConfig, t0, keyInfo) {
   const genId = result.providerMetadata?.gateway?.generationId;
 
   const cost = recordUsage(key, usage, model, result.providerMetadata);
-  logRequest({ proto: "chat", model, tokens: usage.total, ms: Date.now() - t0, keyIndex, stop: finishReason, ...cost });
+  logRequest({ proto: "chat", model, tokens: usage.total, ms: Date.now() - t0, keyIndex, stop: finishReason, ...cost,
+    cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite });
 
   const text = result.text || "";
   const allToolCalls = (result.toolCalls || []).map((tc) => ({
@@ -347,7 +348,8 @@ async function handleOpenAIStream(_req, res, model, genConfig, t0, keyInfo) {
     const elapsed = ((Date.now() - t0) / 1000).toFixed(2);
     const cost = recordUsage(key, usage, model, providerMeta);
     logRequest({ proto: "chat", model, tokens: usage.total, ms: Date.now() - t0, keyIndex,
-      stop: finishReason, tools: hasToolCalls ? toolIndexById.size : 0, stream: true, ...cost });
+      stop: finishReason, tools: hasToolCalls ? toolIndexById.size : 0, stream: true, ...cost,
+      cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite });
 
     stopKeepAlive();
     sendChunk(

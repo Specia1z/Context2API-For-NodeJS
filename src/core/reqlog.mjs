@@ -37,6 +37,7 @@ const W_MODEL = 17;
 const W_TOKENS = 8;
 const W_ELAPSED = 7;
 const W_COST = 11;   // fits "~$0.000029" and "    $12.50"
+const W_CACHE = 13;  // fits "↓375.8k ↑375.8k"
 
 /** Status column. Success prints a blank so the model column stays aligned with
  * ✗ / ⚠ lines — a ragged first column defeats the point of the table. */
@@ -81,6 +82,34 @@ function fmtCost(usd) {
   return `$${usd.toFixed(2)}`;
 }
 
+/**
+ * Prompt-cache activity: `↓` tokens read from cache, `↑` tokens written to it.
+ *
+ * Both are colour-coded because they mean opposite things for the bill: a read
+ * costs 0.1x base input (green — the cache is paying off), a write costs
+ * 1.25-2x (amber — you paid a premium that only earns back on a later read).
+ * Seeing a long run of `↑` with no `↓` is the signature of a cache that keeps
+ * getting invalidated, which is otherwise invisible until the bill arrives.
+ *
+ * Prints nothing when neither happened, so non-cacheable traffic stays clean.
+ */
+function fmtCache(read, write) {
+  const r = Number(read) || 0;
+  const w = Number(write) || 0;
+  if (!r && !w) return "";
+  const parts = [];
+  if (r) parts.push(c("32", `↓${fmtTokens(r)}`));
+  if (w) parts.push(c("33", `↑${fmtTokens(w)}`));
+  return parts.join(" ");
+}
+
+/** Visible width of a string, ignoring ANSI colour escapes — padStart/padEnd
+ * count those bytes, which would silently break column alignment. */
+function padVisible(s, width) {
+  const visible = s.replace(/\x1b\[[0-9;]*m/g, "").length;
+  return visible >= width ? s : " ".repeat(width - visible) + s;
+}
+
 /** "anthropic/claude-opus-5" → "claude-opus-5" (see design note above). */
 function shortModel(id) {
   const s = String(id || "?");
@@ -103,8 +132,10 @@ function shortModel(id) {
  * @param {number} [o.usd]     request cost; omitted when unknown
  * @param {boolean} [o.estimated] true when usd came from the local price table
  *                                rather than the gateway's reported figure
+ * @param {number} [o.cacheRead]  prompt tokens served from cache
+ * @param {number} [o.cacheWrite] prompt tokens written to cache
  */
-export function logRequest({ proto, model, tokens, ms, keyIndex, stop, tools, stream, usd, estimated }) {
+export function logRequest({ proto, model, tokens, ms, keyIndex, stop, tools, stream, usd, estimated, cacheRead, cacheWrite }) {
   const cost = fmtCost(usd);
   const parts = [
     MARK_OK,
@@ -117,6 +148,7 @@ export function logRequest({ proto, model, tokens, ms, keyIndex, stop, tools, st
     // "~" marks a locally estimated cost so it is never mistaken for the
     // gateway's authoritative figure.
     c("35", `${estimated && cost ? "~" : " "}${cost}`.padStart(W_COST)),
+    padVisible(fmtCache(cacheRead, cacheWrite), W_CACHE),
     dim(
       [
         keyIndex !== undefined ? `key#${keyIndex}` : null,

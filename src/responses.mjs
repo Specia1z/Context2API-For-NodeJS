@@ -392,7 +392,7 @@ async function handleResponsesSync(res, reqModel, genConfig, t0, keyInfo, custom
   const text = result.text || "";
   const toolCalls = result.toolCalls || [];
   logRequest({ proto: "resp", model: reqModel, tokens: usage.total, ms: Date.now() - t0,
-    keyIndex, tools: toolCalls.length, ...cost });
+    keyIndex, tools: toolCalls.length, ...cost, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite });
 
   const output = [];
   // Reasoning items come first in Responses output. Emit one reasoning item per
@@ -774,7 +774,7 @@ async function handleResponsesStream(res, reqModel, genConfig, t0, keyInfo, cust
     const serviceTier = providerMeta?.openai?.serviceTier;
     const elapsed = ((Date.now() - t0) / 1000).toFixed(2);
     logRequest({ proto: "resp", model: reqModel, tokens: usage.total, ms: Date.now() - t0,
-      keyIndex, tools: toolParts.size, stream: true, ...cost });
+      keyIndex, tools: toolParts.size, stream: true, ...cost, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite });
 
     const completed = {
       ...baseResponse("completed", finalOutput),
@@ -813,7 +813,7 @@ async function handleCompactionSync(res, reqModel, genConfig, t0, keyInfo) {
   const cost = recordUsage(key, usage, reqModel, result.providerMetadata);
 
   const summary = result.text || "";
-  logRequest({ proto: "cmpt", model: reqModel, tokens: usage.total, ms: Date.now() - t0, keyIndex, stop: `${summary.length}ch`, ...cost });
+  logRequest({ proto: "cmpt", model: reqModel, tokens: usage.total, ms: Date.now() - t0, keyIndex, stop: `${summary.length}ch`, ...cost, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite });
 
   const compactionItem = {
     type: "compaction_summary",
@@ -908,7 +908,7 @@ async function handleCompactionStream(res, reqModel, genConfig, t0, keyInfo) {
     const usage = extractUsage(await streamResult.usage, providerMeta);
     const cost = recordUsage(key, usage, reqModel, providerMeta);
     const elapsed = ((Date.now() - t0) / 1000).toFixed(2);
-    logRequest({ proto: "cmpt", model: reqModel, tokens: usage.total, ms: Date.now() - t0, keyIndex, stop: `${summary.length}ch`, stream: true, ...cost });
+    logRequest({ proto: "cmpt", model: reqModel, tokens: usage.total, ms: Date.now() - t0, keyIndex, stop: `${summary.length}ch`, stream: true, ...cost, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite });
 
     const compactionItem = {
       type: "compaction_summary",

@@ -233,7 +233,8 @@ async function handleGeminiSync(res, model, gatewayModel, genConfig, t0, keyInfo
   }
   if (parts.length === 0) parts.push({ text: "" });
 
-  logRequest({ proto: "gem", model: gatewayModel, tokens: usage.total, ms: Date.now() - t0, keyIndex, ...cost });
+  logRequest({ proto: "gem", model: gatewayModel, tokens: usage.total, ms: Date.now() - t0, keyIndex, ...cost,
+    cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite });
 
   res.set("x-key-index", String(keyIndex));
   res.json({
@@ -319,7 +320,8 @@ async function handleGeminiStream(res, model, gatewayModel, genConfig, t0, keyIn
     const cost = recordUsage(key, usage, gatewayModel, providerMeta);
     stopKeepAlive();
     const elapsed = ((Date.now() - t0) / 1000).toFixed(2);
-    logRequest({ proto: "gem", model: gatewayModel, tokens: usage.total, ms: Date.now() - t0, keyIndex, stream: true, ...cost });
+    logRequest({ proto: "gem", model: gatewayModel, tokens: usage.total, ms: Date.now() - t0, keyIndex, stream: true, ...cost,
+      cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite });
 
     // Final chunk: finishReason + usage.
     send({
