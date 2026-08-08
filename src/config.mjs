@@ -113,14 +113,12 @@ export const ENABLE_SESSION_AFFINITY = process.env.ENABLE_SESSION_AFFINITY !== "
 export const AFFINITY_TTL_MS = parseInt(process.env.AFFINITY_TTL_MS || "3600000", 10);
 export const AFFINITY_MAX_ENTRIES = parseInt(process.env.AFFINITY_MAX_ENTRIES || "10000", 10);
 
-// ── Long-context safeguards ────────────────────────────────────────────────
+// ── Long-context safeguard ─────────────────────────────────────────────────
 // At extreme context lengths the upstream model loses turn discipline and may
-// hallucinate / continue a fake user turn. Two mitigations, both opt-out:
-//   1. Warn (log) once input tokens cross CONTEXT_WARN_TOKENS — a nudge to /compact.
-//   2. Inject turn-boundary stop sequences so the model halts before emitting a
-//      fabricated "Human:/User:/用户:" turn. Free-form continuations without a
-//      marker can't be caught this way — only the standard role markers.
-export const CONTEXT_WARN_TOKENS = parseInt(process.env.CONTEXT_WARN_TOKENS || "400000", 10);
+// hallucinate / continue a fake user turn. Mitigation: inject turn-boundary
+// stop sequences so the model halts before emitting a fabricated
+// "Human:/User:/用户:" turn. Free-form continuations without a marker can't be
+// caught this way — only the standard role markers.
 export const ENABLE_TURN_GUARD = process.env.ENABLE_TURN_GUARD !== "false";
 export const TURN_GUARD_STOPS = ["\n\nHuman:", "\n\nUser:", "\n\n用户:", "\n\n用户："];
 

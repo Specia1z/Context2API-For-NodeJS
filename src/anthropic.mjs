@@ -15,7 +15,6 @@ import {
   mapAnthropicStopReason,
   anthropicErrorType,
   anthropicInputTokens,
-  warnHighContext,
   estimateInputTokens,
   randomId,
   randomMsgId,
@@ -31,7 +30,7 @@ import {
   imageFilePart,
 } from "./util.mjs";
 import { logRequest, logRequestError, silenceSdkError, debugLog, logThinkingWarn } from "./core/reqlog.mjs";
-import { resolveModel, resolveThinking, manualCacheEnabled, gatewayCacheOptions, withCacheBreakpoints, CONTEXT_WARN_TOKENS, ENABLE_TURN_GUARD, mergeStopSequences, getModels } from "./config.mjs";
+import { resolveModel, resolveThinking, manualCacheEnabled, gatewayCacheOptions, withCacheBreakpoints, ENABLE_TURN_GUARD, mergeStopSequences, getModels } from "./config.mjs";
 
 // ---------------------------------------------------------------------------
 // Anthropic Messages ↔ AI SDK translation
@@ -388,7 +387,6 @@ async function handleAnthropicSync(_req, res, claudeModel, gatewayModel, genConf
   const generateResult = await generateText(genConfig);
   const elapsed = ((Date.now() - t0) / 1000).toFixed(2);
   const usage = extractUsage(generateResult.usage, generateResult.providerMetadata);
-  warnHighContext(usage.prompt, CONTEXT_WARN_TOKENS, `${claudeModel} sync`);
   const text = generateResult.text || "";
   const toolCalls = generateResult.toolCalls || [];
   const hasToolCalls = toolCalls.length > 0;
@@ -785,7 +783,6 @@ async function handleAnthropicStream(_req, res, claudeModel, gatewayModel, genCo
     }
 
     const elapsed = ((Date.now() - t0) / 1000).toFixed(2);
-    warnHighContext(finalUsage.prompt, CONTEXT_WARN_TOKENS, `${claudeModel} stream`);
 
     // Leaked-tool-call salvage (streaming). If we held back a tail that looks
     // like tool-use markup AND the model produced no real structured call, parse

@@ -257,7 +257,6 @@ function build() {
     },
 
     misc: {
-      contextWarnTokens: int("CONTEXT_WARN_TOKENS", 400_000, { min: 0 }),
       turnGuard: bool("ENABLE_TURN_GUARD", true),
     },
   };

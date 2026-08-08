@@ -489,15 +489,6 @@ export function anthropicInputTokens(u) {
   return u.prompt > cached ? u.prompt - cached : u.prompt;
 }
 
-// warnHighContext logs once per request when the full input context crosses the
-// warn threshold — a heads-up that the model is entering the unreliable zone
-// (hallucination / fake-user-turn continuation) and the session should compact.
-export function warnHighContext(promptTokens, threshold, label) {
-  if (threshold > 0 && promptTokens >= threshold) {
-    console.warn(`[context] ⚠ ${label}: input=${promptTokens} tokens ≥ ${threshold} — 上下文过长,模型可能越界/幻觉,建议 /compact 或开新会话`);
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Local token counting (for /v1/messages/count_tokens)
 // ---------------------------------------------------------------------------
