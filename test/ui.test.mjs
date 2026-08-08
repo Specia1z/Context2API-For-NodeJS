@@ -12,11 +12,19 @@ import express from "express";
 import { existsSync } from "node:fs";
 import { ADMIN_HTML } from "../src/ui/bundle.mjs";
 
-/** Extract the inlined script (vite-plugin-singlefile emits exactly one). */
+/**
+ * Extract the inlined application script.
+ *
+ * The document now carries two inline scripts: a tiny theme bootstrap in
+ * <head> that sets the `dark` class before first paint, and the app bundle
+ * emitted by vite-plugin-singlefile. Taking the first match would grab the
+ * ~900-byte bootstrap, so pick the largest — the app bundle is three orders of
+ * magnitude bigger and that gap will not close.
+ */
 function bundleScript() {
-  const m = ADMIN_HTML.match(/<script[^>]*>([\s\S]*?)<\/script>/);
-  assert.ok(m, "no inline <script> found — did the singlefile plugin run?");
-  return m[1];
+  const all = [...ADMIN_HTML.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+  assert.ok(all.length, "no inline <script> found — did the singlefile plugin run?");
+  return all.reduce((a, b) => (b.length > a.length ? b : a));
 }
 
 describe("ui bundle", () => {
@@ -156,6 +164,39 @@ describe("shadcn/ui integration", () => {
     for (const token of ["--background", "--foreground", "--primary", "--ring", "--border"]) {
       assert.ok(css.includes(token), `theme token ${token} is not defined`);
     }
+  });
+
+  /**
+   * Both palettes must ship. Only :root would leave dark mode falling back to
+   * light colours — the class would toggle and nothing would change.
+   */
+  test("defines a distinct dark palette, not just :root", () => {
+    const css = ADMIN_HTML.match(/<style[^>]*>([\s\S]*?)<\/style>/g)?.join("") ?? "";
+    const dark = /\.dark\s*\{[^}]*--background:\s*([^;]+);/.exec(css);
+    assert.ok(dark, ".dark block does not define --background");
+    const root = /:root\s*\{[^}]*--background:\s*([^;]+);/.exec(css);
+    assert.ok(root, ":root does not define --background");
+    assert.notEqual(
+      dark[1].trim(),
+      root[1].trim(),
+      "light and dark --background are identical — the theme switch would be a no-op",
+    );
+  });
+
+  /**
+   * The theme bootstrap runs before React mounts and is what prevents a
+   * light-mode flash. It lives in index.html rather than the bundle, so a
+   * build that dropped <head> scripts would silently reintroduce the flash.
+   */
+  test("theme bootstrap runs before paint", () => {
+    const scripts = [...ADMIN_HTML.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+    const boot = scripts.find((s) => s.includes("c2a.theme"));
+    assert.ok(boot, "no pre-paint theme script found");
+    assert.ok(
+      ADMIN_HTML.indexOf(boot) < ADMIN_HTML.indexOf('id="root"'),
+      "theme script must precede the mount point or the page paints unthemed first",
+    );
+    assert.doesNotThrow(() => new Function(boot), "theme bootstrap does not parse");
   });
 });
 

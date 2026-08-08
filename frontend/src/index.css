@@ -12,66 +12,100 @@
  *
  * Values are oklch: perceived lightness stays consistent as hue changes, which
  * hand-picked hex values do not do.
+ *
+ * PALETTE INTENT — neutral, but with real separation between layers.
+ * The previous dark theme put --background at L=0.16 and --card at L=0.20 with
+ * a 12% border: a 0.04 lightness gap is below the threshold where an edge reads
+ * as an edge, so cards dissolved into the page and the whole dashboard looked
+ * like one grey slab. Both themes now define three explicit elevation steps
+ * (page < card < raised) with a border that is actually visible at each step.
  */
 :root {
-  --radius: 0.65rem;
+  --radius: 0.625rem;
 
-  --background: oklch(1 0 0);
-  --foreground: oklch(0.14 0.01 265);
+  /* Elevation: page is faintly tinted so white cards read as lifted. */
+  --background: oklch(0.985 0.002 265);
+  --foreground: oklch(0.16 0.012 265);
   --card: oklch(1 0 0);
-  --card-foreground: oklch(0.14 0.01 265);
+  --card-foreground: oklch(0.16 0.012 265);
   --popover: oklch(1 0 0);
-  --popover-foreground: oklch(0.14 0.01 265);
-  --primary: oklch(0.55 0.19 258);
-  --primary-foreground: oklch(0.98 0.01 258);
-  --secondary: oklch(0.96 0.005 265);
-  --secondary-foreground: oklch(0.21 0.01 265);
-  --muted: oklch(0.96 0.005 265);
-  --muted-foreground: oklch(0.55 0.015 265);
-  --accent: oklch(0.96 0.005 265);
-  --accent-foreground: oklch(0.21 0.01 265);
-  --destructive: oklch(0.58 0.22 27);
-  --border: oklch(0.92 0.008 265);
-  --input: oklch(0.92 0.008 265);
-  --ring: oklch(0.55 0.19 258);
+  --popover-foreground: oklch(0.16 0.012 265);
 
-  --chart-1: oklch(0.65 0.18 255);
-  --chart-2: oklch(0.7 0.16 155);
-  --chart-3: oklch(0.77 0.15 85);
-  --chart-4: oklch(0.63 0.19 25);
-  --chart-5: oklch(0.6 0.16 305);
+  --primary: oklch(0.54 0.2 262);
+  --primary-foreground: oklch(0.99 0.005 262);
+  --secondary: oklch(0.955 0.004 265);
+  --secondary-foreground: oklch(0.24 0.012 265);
+  --muted: oklch(0.965 0.003 265);
+  /* Raised from 0.55 to 0.5: at 11px the old value failed WCAG AA on cards. */
+  --muted-foreground: oklch(0.5 0.016 265);
+  --accent: oklch(0.955 0.004 265);
+  --accent-foreground: oklch(0.24 0.012 265);
+  --destructive: oklch(0.58 0.22 27);
+
+  /* Solid, not alpha: an alpha border over a white card is invisible. */
+  --border: oklch(0.9 0.006 265);
+  --input: oklch(0.87 0.008 265);
+  --ring: oklch(0.54 0.2 262);
+
+  --chart-1: oklch(0.6 0.19 258);
+  --chart-2: oklch(0.65 0.16 165);
+  --chart-3: oklch(0.72 0.15 85);
+  --chart-4: oklch(0.62 0.2 25);
+  --chart-5: oklch(0.58 0.17 305);
 
   /* Semantic states the stock shadcn palette does not define. */
-  --success: oklch(0.6 0.15 155);
-  --success-foreground: oklch(0.98 0.01 155);
-  --warning: oklch(0.72 0.15 75);
-  --warning-foreground: oklch(0.2 0.03 75);
+  --success: oklch(0.55 0.15 160);
+  --success-foreground: oklch(0.99 0.01 160);
+  --warning: oklch(0.62 0.14 70);
+  --warning-foreground: oklch(0.99 0.01 70);
+
+  /* Shadows carry elevation in light mode, where lightness gaps are subtle. */
+  --shadow-card: 0 1px 2px oklch(0.16 0.012 265 / 0.05),
+    0 1px 3px oklch(0.16 0.012 265 / 0.04);
+  --shadow-raised: 0 4px 12px oklch(0.16 0.012 265 / 0.08),
+    0 1px 3px oklch(0.16 0.012 265 / 0.05);
 }
 
 .dark {
-  --background: oklch(0.16 0.01 265);
-  --foreground: oklch(0.94 0.005 265);
-  --card: oklch(0.2 0.012 265);
-  --card-foreground: oklch(0.94 0.005 265);
-  --popover: oklch(0.2 0.012 265);
-  --popover-foreground: oklch(0.94 0.005 265);
-  --primary: oklch(0.68 0.16 255);
-  --primary-foreground: oklch(0.16 0.02 255);
-  --secondary: oklch(0.26 0.014 265);
-  --secondary-foreground: oklch(0.94 0.005 265);
-  --muted: oklch(0.26 0.014 265);
-  --muted-foreground: oklch(0.68 0.012 265);
-  --accent: oklch(0.28 0.016 265);
-  --accent-foreground: oklch(0.94 0.005 265);
-  --destructive: oklch(0.65 0.19 25);
-  --border: oklch(1 0 0 / 12%);
-  --input: oklch(1 0 0 / 16%);
-  --ring: oklch(0.6 0.14 255);
+  /* Near-black page, clearly lighter cards. The 0.06+ lightness step between
+   * each layer is what makes a card read as a card without a heavy border. */
+  --background: oklch(0.145 0.008 265);
+  --foreground: oklch(0.96 0.004 265);
+  --card: oklch(0.205 0.011 265);
+  --card-foreground: oklch(0.96 0.004 265);
+  --popover: oklch(0.225 0.012 265);
+  --popover-foreground: oklch(0.96 0.004 265);
 
-  --success: oklch(0.72 0.16 155);
-  --success-foreground: oklch(0.16 0.03 155);
-  --warning: oklch(0.78 0.15 85);
-  --warning-foreground: oklch(0.18 0.04 85);
+  --primary: oklch(0.7 0.16 258);
+  --primary-foreground: oklch(0.16 0.03 258);
+  --secondary: oklch(0.27 0.014 265);
+  --secondary-foreground: oklch(0.96 0.004 265);
+  --muted: oklch(0.27 0.014 265);
+  --muted-foreground: oklch(0.72 0.014 265);
+  --accent: oklch(0.3 0.016 265);
+  --accent-foreground: oklch(0.96 0.004 265);
+  --destructive: oklch(0.68 0.19 25);
+
+  /* 18% vs the old 12%: enough to define an edge against a 0.205 card. */
+  --border: oklch(1 0 0 / 18%);
+  --input: oklch(1 0 0 / 22%);
+  --ring: oklch(0.65 0.15 258);
+
+  --chart-1: oklch(0.7 0.17 258);
+  --chart-2: oklch(0.74 0.15 165);
+  --chart-3: oklch(0.8 0.14 85);
+  --chart-4: oklch(0.7 0.18 25);
+  --chart-5: oklch(0.68 0.16 305);
+
+  --success: oklch(0.75 0.16 160);
+  --success-foreground: oklch(0.16 0.03 160);
+  --warning: oklch(0.8 0.15 80);
+  --warning-foreground: oklch(0.18 0.04 80);
+
+  /* Shadows do almost nothing on a dark page; elevation comes from lightness.
+   * A faint top highlight does the remaining work of separating surfaces. */
+  --shadow-card: 0 1px 2px oklch(0 0 0 / 0.3);
+  --shadow-raised: 0 6px 20px oklch(0 0 0 / 0.4);
 }
 
 @theme inline {

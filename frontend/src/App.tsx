@@ -3,6 +3,7 @@ import { api, setToken, setUnauthorizedHandler, getToken } from "@/lib/api";
 import { useToasts } from "@/lib/hooks";
 import { Button, Card, CardBody, Input, StatusBadge, Spinner } from "@/components/shared";
 import { cn } from "@/lib/utils";
+import { ThemeToggle } from "@/components/ThemeToggle";
 import Overview from "@/pages/Overview";
 import Accounts from "@/pages/Accounts";
 import Register from "@/pages/Register";
@@ -134,43 +135,53 @@ export default function App() {
 
   return (
     <div className="flex h-full flex-col">
-      <header className="sticky top-0 z-30 border-b bg-background/85 backdrop-blur">
-        <div className="mx-auto flex max-w-[1500px] items-center gap-3 px-4 py-2.5">
-          <div className="flex items-center gap-2">
-            <div className="grid size-7 place-items-center rounded-lg bg-primary text-sm font-bold text-black">
+      {/* Two rows: identity + global actions on top, navigation below. Cramming
+          both into one row forced the tabs to compete with the brand for space
+          and left no room for an active-state indicator. */}
+      <header className="sticky top-0 z-30 border-b bg-background/80 backdrop-blur-md">
+        <div className="mx-auto flex max-w-[1500px] items-center gap-3 px-5 pt-3">
+          <div className="flex items-center gap-2.5">
+            <div className="grid size-7 place-items-center rounded-lg bg-primary text-[13px] font-bold text-primary-foreground">
               C
             </div>
-            <span className="text-sm font-semibold">Context2API</span>
-            <StatusBadge tone="info">v2</StatusBadge>
+            <span className="text-[15px] font-semibold tracking-tight">Context2API</span>
+            <StatusBadge tone="info" className="h-5 px-1.5 text-[10px]">v2</StatusBadge>
           </div>
 
-          <nav className="ml-4 flex flex-1 gap-0.5 overflow-x-auto">
-            {visibleTabs.map((t) => (
-              <button
-                key={t.id}
-                onClick={() => setTab(t.id)}
-                className={cn(
-                  "flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm transition-colors",
-                  tab === t.id
-                    ? "bg-accent font-medium"
-                    : "text-muted-foreground hover:bg-card hover:text-foreground",
-                )}
-              >
-                <t.icon className="size-4" />
-                {t.label}
-              </button>
-            ))}
-          </nav>
-
-          {authRequired && (
-            <Button size="sm" variant="ghost" onClick={() => { setToken(""); setAuthed(false); }}>
-              <LogOut className="size-3.5" /> 退出
-            </Button>
-          )}
+          <div className="ml-auto flex items-center gap-2">
+            <ThemeToggle />
+            {authRequired && (
+              <Button size="sm" variant="ghost" onClick={() => { setToken(""); setAuthed(false); }}>
+                <LogOut className="size-3.5" /> 退出
+              </Button>
+            )}
+          </div>
         </div>
+
+        <nav className="mx-auto flex max-w-[1500px] gap-1 overflow-x-auto px-5">
+          {visibleTabs.map((t) => (
+            <button
+              key={t.id}
+              onClick={() => setTab(t.id)}
+              className={cn(
+                "relative flex shrink-0 items-center gap-1.5 px-2.5 py-2.5 text-[13px] transition-colors",
+                // Underline indicator instead of a filled pill: it marks the
+                // active tab without adding another filled surface to a page
+                // that is already all cards.
+                "after:absolute after:inset-x-1 after:-bottom-px after:h-0.5 after:rounded-full after:transition-colors",
+                tab === t.id
+                  ? "font-medium text-foreground after:bg-primary"
+                  : "text-muted-foreground after:bg-transparent hover:text-foreground",
+              )}
+            >
+              <t.icon className="size-4" />
+              {t.label}
+            </button>
+          ))}
+        </nav>
       </header>
 
-      <main className="mx-auto w-full max-w-[1500px] flex-1 space-y-3 p-4">
+      <main className="mx-auto w-full max-w-[1500px] flex-1 space-y-4 p-5">
         {!poolAvailable && (
           <Card className="border-warning">
             <CardBody className="flex items-start gap-2 py-2.5 text-sm">

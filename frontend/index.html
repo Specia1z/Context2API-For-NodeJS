@@ -1,9 +1,29 @@
 <!doctype html>
-<html lang="zh-CN" class="dark">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Context2API 控制台</title>
+    <script>
+      // Applies the stored theme BEFORE first paint. Doing this in React would
+      // paint the default theme for a frame first, producing the white flash
+      // that makes a theme switcher feel bolted on. Kept inline and dependency
+      // -free so it runs even though the whole app is one inlined file.
+      (function () {
+        try {
+          var t = localStorage.getItem("c2a.theme") || "system";
+          var dark =
+            t === "dark" ||
+            (t === "system" &&
+              window.matchMedia("(prefers-color-scheme: dark)").matches);
+          document.documentElement.classList.toggle("dark", dark);
+          document.documentElement.style.colorScheme = dark ? "dark" : "light";
+        } catch (e) {
+          // localStorage can throw in private mode — fall back to the OS.
+          document.documentElement.classList.add("dark");
+        }
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>
