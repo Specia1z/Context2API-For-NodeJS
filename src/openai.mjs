@@ -10,6 +10,7 @@ import {
   getGatewayCount,
   isDrainModel,
   keyLabel,
+  getRawCatalog,
   keyCreditsByMask,
   routingStrategy,
 } from "./gateway.mjs";
@@ -409,6 +410,30 @@ export function registerOpenAIRoutes(app) {
 
   app.get("/v1/models", authMiddleware, (_req, res) => {
     res.json({ object: "list", data: getModels() });
+  });
+
+  /**
+   * Full upstream catalog — pricing, tags, descriptions, hosting provider.
+   *
+   * Separate from /v1/models on purpose: that endpoint must keep the
+   * OpenAI-compatible shape clients parse, and widening it risks breaking a
+   * client that validates the response. This one exists for the console's
+   * catalog view and is free to carry whatever upstream reports.
+   *
+   * Served from the cache populated by the existing model refresh, so opening
+   * the page costs no upstream request.
+   */
+  app.get("/v1/models/catalog", authMiddleware, (_req, res) => {
+    const models = getRawCatalog();
+    res.json({
+      object: "list",
+      count: models.length,
+      // Rows are passed through verbatim. The pricing shape varies by model
+      // type (token / per-image / per-second / tiered), and normalising it
+      // here would mean deciding on the server what the UI can render — a
+      // decision better made where the rendering happens.
+      data: models,
+    });
   });
 
   app.get("/v1/usage", authMiddleware, (_req, res) => {

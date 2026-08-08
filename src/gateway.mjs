@@ -335,6 +335,23 @@ function toOpenAIModel(m) {
   return { id: m.id, object: "model", created: 0, owned_by: owned, ...(m.name && { name: m.name }), ...(m.modelType && { type: m.modelType }) };
 }
 
+/**
+ * The upstream catalog exactly as `/config` returned it — pricing, tags,
+ * descriptions and all.
+ *
+ * `toOpenAIModel` deliberately narrows each entry to the OpenAI-compatible
+ * shape (id/object/created/owned_by/name/type) because that is what clients
+ * expect from /v1/models. The console's catalog view needs the parts that
+ * projection throws away, so the raw rows are kept here rather than re-fetched:
+ * /config is ~190 KB and already pulled on the existing refresh timer.
+ */
+let _rawCatalog = [];
+
+/** Raw upstream catalog rows. Empty until the first successful refresh. */
+export function getRawCatalog() {
+  return _rawCatalog;
+}
+
 // fetchUpstreamModels returns the live model list as OpenAI rows, or null if no
 // key could reach /config. Only "language" models are kept by default.
 export async function fetchUpstreamModels({ all = false } = {}) {
@@ -355,7 +372,12 @@ export async function fetchUpstreamModels({ all = false } = {}) {
       const rows = data.models
         .filter((m) => m && m.id && (all || m.modelType === "language" || !m.modelType))
         .map(toOpenAIModel);
-      if (rows.length) return rows;
+      if (rows.length) {
+        // Only replace the cache on a successful, non-empty read — a partial
+        // failure must not blank out a catalog the console is already showing.
+        _rawCatalog = data.models.filter((m) => m && m.id);
+        return rows;
+      }
     } catch {
       // try the next key
     }

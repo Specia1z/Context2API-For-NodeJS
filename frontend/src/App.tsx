@@ -11,8 +11,9 @@ import Usage from "@/pages/Usage";
 import Automation from "@/pages/Automation";
 import Playground from "@/pages/Playground";
 import Settings from "@/pages/Settings";
+import Models from "@/pages/Models";
 import {
-  LayoutDashboard, Users, UserPlus, BarChart3, Bot, FlaskConical, LogOut, CheckCircle2, XCircle, Info, SlidersHorizontal,
+  LayoutDashboard, Users, UserPlus, BarChart3, Bot, FlaskConical, LogOut, CheckCircle2, XCircle, Info, SlidersHorizontal, Boxes,
 } from "lucide-react";
 
 // `pool: true` marks a tab that needs the account-pool API. With POOL_MODE=off
@@ -24,6 +25,7 @@ const TABS = [
   { id: "register", label: "注册", icon: UserPlus, El: Register, pool: true },
   { id: "usage", label: "用量", icon: BarChart3, El: Usage, pool: true },
   { id: "automation", label: "自动化", icon: Bot, El: Automation, pool: true },
+  { id: "models", label: "模型", icon: Boxes, El: Models, pool: false },
   { id: "playground", label: "测试", icon: FlaskConical, El: Playground, pool: false },
   { id: "settings", label: "设置", icon: SlidersHorizontal, El: Settings, pool: true },
 ] as const;

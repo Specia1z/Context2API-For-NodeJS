@@ -283,6 +283,45 @@ export interface RelayHealth {
   sentinel: { enabled: boolean; state: string; since: number | null; mail: boolean; webhook: string | null };
 }
 
+/** A tier in a volume-based price ladder (e.g. cheaper below 128k tokens). */
+export interface PriceTier { cost: string; min: number; max?: number }
+
+/**
+ * Pricing as the upstream reports it. The shape varies by model type, and only
+ * `input`/`output` are always present — for image/video/speech models those two
+ * are often "0" and the real cost lives in one of the specialised fields, so a
+ * UI that reads only input/output would show them all as free.
+ */
+export interface CatalogPricing {
+  input: string;
+  output: string;
+  input_cache_read?: string;
+  input_cache_write?: string;
+  input_tiers?: PriceTier[];
+  output_tiers?: PriceTier[];
+  input_cache_read_tiers?: PriceTier[];
+  input_cache_write_tiers?: PriceTier[];
+  /** Flat price per generated image. */
+  image?: string;
+  /** Per-second cost, keyed by output resolution. */
+  video_duration_pricing?: Array<{ resolution: string; cost_per_second: string }>;
+  video_token_pricing?: { tiers?: unknown[] };
+  speech_input_character_cost?: string;
+  transcription_duration_cost_per_second?: string;
+}
+
+export interface CatalogModel {
+  id: string;
+  name: string;
+  description: string;
+  modelType: "language" | "image" | "video" | "embedding" | "speech" | "transcription" | "reranking";
+  tags?: string[];
+  /** `provider` here is who actually hosts it (bedrock/vertex/…), which can
+   *  differ from the brand in `id`. */
+  specification?: { provider?: string; modelId?: string; type?: string };
+  pricing: CatalogPricing;
+}
+
 export interface RelayUsage {
   uptime_seconds: number; keys: number; strategy: string;
   cache_summary: Record<string, any>;
@@ -352,6 +391,8 @@ export const api = {
    */
   models: () =>
     get<{ data: Array<{ id: string; owned_by?: string; name?: string; type?: string }> }>("/v1/models"),
+  /** Full upstream catalog: pricing, tags, hosting provider. Console-only. */
+  catalog: () => get<{ count: number; data: CatalogModel[] }>("/v1/models/catalog"),
   chat: (body: unknown) => post<any>("/v1/chat/completions", body),
   chatStream,
 };
