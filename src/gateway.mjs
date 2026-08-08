@@ -299,7 +299,7 @@ rebuildGateways(CONTEXT_API_KEYS);
 export function markKeyCooldown(key, reason) {
   if (!key) return;
   cooldownUntil.set(key, Date.now() + KEY_COOLDOWN_MS);
-  logEvent("warn", "key", `${maskKey(key)} 冷却 ${KEY_COOLDOWN_MS / 1000}s (${reason})`);
+  logEvent("warn", "key", `${keyLabel(key)} 冷却 ${KEY_COOLDOWN_MS / 1000}s (${reason})`);
   reportBadKeyToPool(key, reason); // tell the pool to demote the owning account
 }
 
@@ -379,6 +379,32 @@ export async function refreshModels() {
 export function maskKey(key) {
   if (!key || key.length <= 16) return key || "?";
   return key.slice(0, 12) + "…" + key.slice(-4);
+}
+
+/**
+ * Short, STABLE label for a key, for logs and the x-key-index header.
+ *
+ * Deliberately derived from the key itself rather than its position in
+ * `gateways`. That array is rebuilt whenever the pool changes (an exhausted
+ * account is dropped, a new one registers), and every entry after the removed
+ * one shifts down — so a positional index silently starts referring to a
+ * different key. In practice that made logs read as though a key that had just
+ * been cooled down was still serving traffic:
+ *
+ *   18:56:21 ⚠ key ctx_514c2160…21ed 冷却 300s   ← key#18 at that moment
+ *   18:56:23    pool keys 57 → 56                ← array rebuilt, indices shift
+ *   18:57:49 ⚠ key ctx_53036868…1e2f 冷却 300s   ← a DIFFERENT key, also "key#18"
+ *
+ * The cooldown was working correctly the whole time (verified: 0 hits in 200
+ * selections after cooling a key); only the label was ambiguous. Using the
+ * key's own prefix means the same key always reads the same, across rebuilds.
+ */
+export function keyLabel(key) {
+  if (!key) return "?";
+  // ctx_514c2160abcd… → "514c2160". Long enough to be unique in a pool of
+  // hundreds, short enough to keep the log column narrow.
+  const body = key.startsWith("ctx_") ? key.slice(4) : key;
+  return body.slice(0, 8);
 }
 
 // ---------------------------------------------------------------------------
@@ -466,7 +492,7 @@ export function nextEntry(sessionId, opts = {}) {
       if (rich && (rc === undefined || rc >= LOW_CREDITS_DRAIN)) {
         _affinity.delete(sessionId);
         affinitySet(sessionId, rich.key);
-        debugLog(`key 主动迁移 ${maskKey(bound.key)} (~${Math.round(bc)}cr) → ${maskKey(rich.key)} @${opts.inputTokens}tok`);
+        debugLog(`key 主动迁移 ${keyLabel(bound.key)} (~${Math.round(bc)}cr) → ${keyLabel(rich.key)} @${opts.inputTokens}tok`);
         return { ...rich, pinned: false };
       }
     }

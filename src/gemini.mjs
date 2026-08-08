@@ -5,6 +5,7 @@ import {
   recordUsage,
   getGatewayCount,
   isDrainModel,
+  keyLabel,
 } from "./gateway.mjs";
 import {
   extractUpstreamError,
@@ -233,7 +234,7 @@ async function handleGeminiSync(res, model, gatewayModel, genConfig, t0, keyInfo
   }
   if (parts.length === 0) parts.push({ text: "" });
 
-  logRequest({ proto: "gem", model: gatewayModel, tokens: usage.total, ms: Date.now() - t0, keyIndex, ...cost,
+  logRequest({ proto: "gem", model: gatewayModel, tokens: usage.total, ms: Date.now() - t0, keyLabel: keyLabel(key), ...cost,
     cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite });
 
   res.set("x-key-index", String(keyIndex));
@@ -288,7 +289,7 @@ async function handleGeminiStream(res, model, gatewayModel, genConfig, t0, keyIn
       if (ptype === "error") {
         if (firstByte && !headersWritten) throw part.error;
         const ue = extractUpstreamError(part.error);
-        logRequestError({ proto: "gem", status: ue.status, code: ue.code, message: ue.message, keyIndex, action: "流中断" });
+        logRequestError({ proto: "gem", status: ue.status, code: ue.code, message: ue.message, keyLabel: keyLabel(key), action: "流中断" });
         send({ error: { code: ue.status, message: clientErrorMessage(ue.status, ue.code, ue.message), status: geminiStatus(ue.status) } });
         continue;
       }
@@ -320,7 +321,7 @@ async function handleGeminiStream(res, model, gatewayModel, genConfig, t0, keyIn
     const cost = recordUsage(key, usage, gatewayModel, providerMeta);
     stopKeepAlive();
     const elapsed = ((Date.now() - t0) / 1000).toFixed(2);
-    logRequest({ proto: "gem", model: gatewayModel, tokens: usage.total, ms: Date.now() - t0, keyIndex, stream: true, ...cost,
+    logRequest({ proto: "gem", model: gatewayModel, tokens: usage.total, ms: Date.now() - t0, keyLabel: keyLabel(key), stream: true, ...cost,
       cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite });
 
     // Final chunk: finishReason + usage.
@@ -334,7 +335,7 @@ async function handleGeminiStream(res, model, gatewayModel, genConfig, t0, keyIn
     stopKeepAlive();
     if (isAbortError(e) || res.destroyed) { if (!headersWritten) throw e; return; }
     const { status, message, code } = extractUpstreamError(e);
-    logRequestError({ proto: "gem", status, code, message, keyIndex });
+    logRequestError({ proto: "gem", status, code, message, keyLabel: keyLabel(key) });
     if (!headersWritten) throw e;
     if (!res.writableEnded) {
       send({ error: { code: status, message: clientErrorMessage(status, code, message), status: geminiStatus(status) } });

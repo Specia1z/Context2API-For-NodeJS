@@ -5,6 +5,7 @@ import {
   recordUsage,
   getGatewayCount,
   isDrainModel,
+  keyLabel,
 } from "./gateway.mjs";
 import {
   authMiddleware,
@@ -392,7 +393,7 @@ async function handleResponsesSync(res, reqModel, genConfig, t0, keyInfo, custom
   const text = result.text || "";
   const toolCalls = result.toolCalls || [];
   logRequest({ proto: "resp", model: reqModel, tokens: usage.total, ms: Date.now() - t0,
-    keyIndex, tools: toolCalls.length, ...cost, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite });
+    keyLabel: keyLabel(key), tools: toolCalls.length, ...cost, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite });
 
   const output = [];
   // Reasoning items come first in Responses output. Emit one reasoning item per
@@ -694,7 +695,7 @@ async function handleResponsesStream(res, reqModel, genConfig, t0, keyInfo, cust
       if (ptype === "error") {
         if (!headersWritten) throw part.error;
         const ue = extractUpstreamError(part.error);
-        logRequestError({ proto: "resp", status: ue.status, code: ue.code, message: ue.message, keyIndex, action: "流中断" });
+        logRequestError({ proto: "resp", status: ue.status, code: ue.code, message: ue.message, keyLabel: keyLabel(key), action: "流中断" });
         sendEvent("error", { code: "api_error", message: clientErrorMessage(ue.status, ue.code, ue.message) });
         continue;
       }
@@ -774,7 +775,7 @@ async function handleResponsesStream(res, reqModel, genConfig, t0, keyInfo, cust
     const serviceTier = providerMeta?.openai?.serviceTier;
     const elapsed = ((Date.now() - t0) / 1000).toFixed(2);
     logRequest({ proto: "resp", model: reqModel, tokens: usage.total, ms: Date.now() - t0,
-      keyIndex, tools: toolParts.size, stream: true, ...cost, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite });
+      keyLabel: keyLabel(key), tools: toolParts.size, stream: true, ...cost, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite });
 
     const completed = {
       ...baseResponse("completed", finalOutput),
@@ -794,7 +795,7 @@ async function handleResponsesStream(res, reqModel, genConfig, t0, keyInfo, cust
     stopKeepAlive();
     if (isAbortError(e) || res.destroyed) { if (!headersWritten) throw e; return; }
     const { status, message, code } = extractUpstreamError(e);
-    logRequestError({ proto: "resp", status, code, message, keyIndex });
+    logRequestError({ proto: "resp", status, code, message, keyLabel: keyLabel(key) });
     if (!headersWritten) throw e;
     if (!res.writableEnded) {
       sendEvent("error", { code: code || String(status), message: clientErrorMessage(status, code, message) });
@@ -813,7 +814,7 @@ async function handleCompactionSync(res, reqModel, genConfig, t0, keyInfo) {
   const cost = recordUsage(key, usage, reqModel, result.providerMetadata);
 
   const summary = result.text || "";
-  logRequest({ proto: "cmpt", model: reqModel, tokens: usage.total, ms: Date.now() - t0, keyIndex, stop: `${summary.length}ch`, ...cost, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite });
+  logRequest({ proto: "cmpt", model: reqModel, tokens: usage.total, ms: Date.now() - t0, keyLabel: keyLabel(key), stop: `${summary.length}ch`, ...cost, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite });
 
   const compactionItem = {
     type: "compaction_summary",
@@ -882,7 +883,7 @@ async function handleCompactionStream(res, reqModel, genConfig, t0, keyInfo) {
       if (ptype === "error") {
         if (!headersWritten) throw part.error; // pre-first-byte → let streamWithFailover switch keys
         const ue = extractUpstreamError(part.error);
-        logRequestError({ proto: "cmpt", status: ue.status, code: ue.code, message: ue.message, keyIndex, action: "流中断" });
+        logRequestError({ proto: "cmpt", status: ue.status, code: ue.code, message: ue.message, keyLabel: keyLabel(key), action: "流中断" });
         sendEvent("error", { code: "api_error", message: clientErrorMessage(ue.status, ue.code, ue.message) });
         continue;
       }
@@ -908,7 +909,7 @@ async function handleCompactionStream(res, reqModel, genConfig, t0, keyInfo) {
     const usage = extractUsage(await streamResult.usage, providerMeta);
     const cost = recordUsage(key, usage, reqModel, providerMeta);
     const elapsed = ((Date.now() - t0) / 1000).toFixed(2);
-    logRequest({ proto: "cmpt", model: reqModel, tokens: usage.total, ms: Date.now() - t0, keyIndex, stop: `${summary.length}ch`, stream: true, ...cost, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite });
+    logRequest({ proto: "cmpt", model: reqModel, tokens: usage.total, ms: Date.now() - t0, keyLabel: keyLabel(key), stop: `${summary.length}ch`, stream: true, ...cost, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite });
 
     const compactionItem = {
       type: "compaction_summary",
@@ -935,7 +936,7 @@ async function handleCompactionStream(res, reqModel, genConfig, t0, keyInfo) {
     stopKeepAlive();
     if (isAbortError(e) || res.destroyed) { if (!headersWritten) throw e; return; }
     const { status, message, code } = extractUpstreamError(e);
-    logRequestError({ proto: "cmpt", status, code, message, keyIndex });
+    logRequestError({ proto: "cmpt", status, code, message, keyLabel: keyLabel(key) });
     if (!headersWritten) throw e;
     if (!res.writableEnded) {
       sendEvent("error", { code: code || String(status), message: clientErrorMessage(status, code, message) });

@@ -9,6 +9,7 @@ import {
   usageStore,
   getGatewayCount,
   isDrainModel,
+  keyLabel,
   keyCreditsByMask,
   routingStrategy,
 } from "./gateway.mjs";
@@ -216,7 +217,7 @@ async function handleOpenAISync(_req, res, model, genConfig, t0, keyInfo) {
   const genId = result.providerMetadata?.gateway?.generationId;
 
   const cost = recordUsage(key, usage, model, result.providerMetadata);
-  logRequest({ proto: "chat", model, tokens: usage.total, ms: Date.now() - t0, keyIndex, stop: finishReason, ...cost,
+  logRequest({ proto: "chat", model, tokens: usage.total, ms: Date.now() - t0, keyLabel: keyLabel(key), stop: finishReason, ...cost,
     cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite });
 
   const text = result.text || "";
@@ -347,7 +348,7 @@ async function handleOpenAIStream(_req, res, model, genConfig, t0, keyInfo) {
 
     const elapsed = ((Date.now() - t0) / 1000).toFixed(2);
     const cost = recordUsage(key, usage, model, providerMeta);
-    logRequest({ proto: "chat", model, tokens: usage.total, ms: Date.now() - t0, keyIndex,
+    logRequest({ proto: "chat", model, tokens: usage.total, ms: Date.now() - t0, keyLabel: keyLabel(key),
       stop: finishReason, tools: hasToolCalls ? toolIndexById.size : 0, stream: true, ...cost,
       cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite });
 
@@ -366,7 +367,7 @@ async function handleOpenAIStream(_req, res, model, genConfig, t0, keyInfo) {
     stopKeepAlive();
     if (isAbortError(e) || res.destroyed) { if (!headersWritten) throw e; return; }
     const { status, message, code } = extractUpstreamError(e);
-    logRequestError({ proto: "chat", status, code, message, keyIndex });
+    logRequestError({ proto: "chat", status, code, message, keyLabel: keyLabel(key) });
     if (!headersWritten) throw e;
     if (!res.writableEnded) {
       res.write(
@@ -645,7 +646,7 @@ export function registerOpenAIRoutes(app) {
         const elapsed = ((Date.now() - t0) / 1000).toFixed(2);
         const images = result.images?.length ? result.images : (result.image ? [result.image] : []);
         const cost = recordUsage(entry.key, { prompt: 0, completion: 0, total: 0 }, model, result.providerMetadata);
-        logRequest({ proto: "img", model, tokens: 0, ms: Date.now() - t0, keyIndex: entry.keyIndex, stop: `n=${images.length}`, ...cost });
+        logRequest({ proto: "img", model, tokens: 0, ms: Date.now() - t0, keyLabel: keyLabel(entry.key), stop: `n=${images.length}`, ...cost });
         res.set("x-key-index", String(entry.keyIndex));
         res.json({
           created: Math.floor(Date.now() / 1000),

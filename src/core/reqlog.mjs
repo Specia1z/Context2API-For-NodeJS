@@ -125,7 +125,8 @@ function shortModel(id) {
  * @param {string} o.model     gateway model id
  * @param {number} o.tokens    total tokens
  * @param {number} o.ms        wall-clock duration
- * @param {number} [o.keyIndex]
+ * @param {string} [o.keyLabel] stable key identity (see gateway.mjs#keyLabel);
+ *        preferred over keyIndex, which is only an array position
  * @param {string} [o.stop]    finish reason
  * @param {number} [o.tools]   tool-call count, omitted when zero
  * @param {boolean} [o.stream]
@@ -135,7 +136,7 @@ function shortModel(id) {
  * @param {number} [o.cacheRead]  prompt tokens served from cache
  * @param {number} [o.cacheWrite] prompt tokens written to cache
  */
-export function logRequest({ proto, model, tokens, ms, keyIndex, stop, tools, stream, usd, estimated, cacheRead, cacheWrite }) {
+export function logRequest({ proto, model, tokens, ms, keyLabel, stop, tools, stream, usd, estimated, cacheRead, cacheWrite }) {
   const cost = fmtCost(usd);
   const parts = [
     MARK_OK,
@@ -151,7 +152,7 @@ export function logRequest({ proto, model, tokens, ms, keyIndex, stop, tools, st
     padVisible(fmtCache(cacheRead, cacheWrite), W_CACHE),
     dim(
       [
-        keyIndex !== undefined ? `key#${keyIndex}` : null,
+        keyLabel ? `key ${keyLabel}` : null,
         stop || null,
         tools ? `⚒${tools}` : null,
         stream ? null : "sync",
@@ -168,10 +169,10 @@ export function logRequest({ proto, model, tokens, ms, keyIndex, stop, tools, st
  * and code are what an operator acts on, and the full object is available at
  * debug level via logUpstreamErrorDetail.
  */
-export function logRequestError({ proto, status, code, message, keyIndex, action }) {
+export function logRequestError({ proto, status, code, message, keyLabel, action }) {
   const head = `${c("31", "✗")} ${c("36", String(proto).padEnd(W_PROTO))}`;
   const what = c("31", `${status || "?"}${code ? ` ${code}` : ""}`);
-  const tail = [keyIndex !== undefined ? `key#${keyIndex}` : null, action || null]
+  const tail = [keyLabel ? `key ${keyLabel}` : null, action || null]
     .filter(Boolean)
     .join(" → ");
   log.compact.error(`${head} ${what}${message ? ` ${dim(truncate(message, 90))}` : ""}${tail ? ` ${dim(tail)}` : ""}`);

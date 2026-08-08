@@ -5,6 +5,7 @@ import {
   recordUsage,
   getGatewayCount,
   isDrainModel,
+  keyLabel,
 } from "./gateway.mjs";
 import {
   authMiddleware,
@@ -398,7 +399,7 @@ async function handleAnthropicSync(_req, res, claudeModel, gatewayModel, genConf
   const cmApplied = generateResult.providerMetadata?.anthropic?.contextManagement?.appliedEdits || null;
   const cost = recordUsage(key, usage, gatewayModel, generateResult.providerMetadata);
   logRequest({ proto: "msg", model: gatewayModel, tokens: usage.total, ms: Date.now() - t0,
-    keyIndex, stop: stopReason, tools: hasToolCalls ? toolCalls.length : 0, ...cost,
+    keyLabel: keyLabel(key), stop: stopReason, tools: hasToolCalls ? toolCalls.length : 0, ...cost,
     cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite });
 
   // Build Anthropic content array. Thinking blocks must come FIRST (before text),
@@ -584,7 +585,7 @@ async function handleAnthropicStream(_req, res, claudeModel, gatewayModel, genCo
       if (ptype === "error") {
         if (firstByte && !headersWritten) throw part.error;
         const ue = extractUpstreamError(part.error);
-        logRequestError({ proto: "msg", status: ue.status, code: ue.code, message: ue.message, keyIndex, action: "流中断" });
+        logRequestError({ proto: "msg", status: ue.status, code: ue.code, message: ue.message, keyLabel: keyLabel(key), action: "流中断" });
         sendSSE(res, "error", {
           type: "error",
           error: { type: "api_error", message: clientErrorMessage(ue.status, ue.code, ue.message) },
@@ -843,7 +844,7 @@ async function handleAnthropicStream(_req, res, claudeModel, gatewayModel, genCo
 
     const cost = recordUsage(key, finalUsage, gatewayModel, providerMeta);
     logRequest({ proto: "msg", model: gatewayModel, tokens: finalUsage.total, ms: Date.now() - t0,
-      keyIndex, stop: finalFinishReason, tools: (hasToolCalls || salvagedTool) ? 1 : 0, stream: true, ...cost,
+      keyLabel: keyLabel(key), stop: finalFinishReason, tools: (hasToolCalls || salvagedTool) ? 1 : 0, stream: true, ...cost,
       cacheRead: finalUsage.cacheRead, cacheWrite: finalUsage.cacheWrite });
     if (sawReasoningBlock && !sawReasoningText) {
       // Same signature-only case as the sync path, detected across deltas.
@@ -915,7 +916,7 @@ async function handleAnthropicStream(_req, res, claudeModel, gatewayModel, genCo
     stopKeepAlive();
     if (isAbortError(e) || res.destroyed) return; // client left / timeout — nothing to write
     const { status, message, code } = extractUpstreamError(e);
-    logRequestError({ proto: "msg", status, code, message, keyIndex });
+    logRequestError({ proto: "msg", status, code, message, keyLabel: keyLabel(key) });
     // Headers not yet sent → nothing reached the client; re-throw so
     // streamWithFailover retries the next key instead of writing a dead stream.
     if (!headersWritten) throw e;
