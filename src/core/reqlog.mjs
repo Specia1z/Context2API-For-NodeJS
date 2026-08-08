@@ -1,0 +1,166 @@
+/**
+ * Relay request logging.
+ *
+ * The relay used to print request lines with bare `console.log` and ad-hoc
+ * `key=value` strings. Under real traffic that produced a wall of text: two
+ * lines per request, the model id repeated twice per line, and — worst — the AI
+ * SDK's default `onError` dumping the entire error object (~40 lines of nested
+ * provider metadata) for a single 402.
+ *
+ * This module gives every protocol one aligned line per completed request, so
+ * the eye can scan a column instead of parsing prose. It sits on top of
+ * core/logger.mjs (levels, JSON mode, colour detection) rather than beside it.
+ *
+ * Design notes:
+ *   · Columns are padded to fixed widths so model/tokens/duration line up. When
+ *     a value overflows its column the line just gets longer — never truncated,
+ *     because a clipped model id is worse than a ragged line.
+ *   · Duration is colour-graded (>10s amber, >30s red). Latency is the number
+ *     an operator actually scans for, and a raw string hides outliers.
+ *   · Provider prefixes are dropped from model ids ("anthropic/claude-opus-5"
+ *     → "claude-opus-5"): the prefix is identical on nearly every line, so it
+ *     costs 10 columns and carries almost no information. The full gateway id
+ *     is still logged at debug level.
+ */
+import { createLogger } from "./logger.mjs";
+
+const log = createLogger("relay");
+
+const useColor = process.stdout.isTTY && (process.env.LOG_FORMAT || "").toLowerCase() !== "json" && process.env.NO_COLOR === undefined;
+const c = (code, s) => (useColor ? `\x1b[${code}m${s}\x1b[0m` : String(s));
+const dim = (s) => c("90", s);
+const bold = (s) => c("1", s);
+
+/** Column widths — tuned so the common case (claude-*, 4-6 digit tokens) aligns. */
+const W_PROTO = 4;
+const W_MODEL = 17;
+const W_TOKENS = 8;
+const W_ELAPSED = 7;
+
+/** Status column. Success prints a blank so the model column stays aligned with
+ * ✗ / ⚠ lines — a ragged first column defeats the point of the table. */
+const MARK_OK = " ";
+
+/** 375797 → "375.8k". Keeps the token column narrow without losing magnitude. */
+function fmtTokens(n) {
+  const v = Number(n) || 0;
+  if (v < 1000) return String(v);
+  if (v < 1000000) return (v / 1000).toFixed(1).replace(/\.0$/, "") + "k";
+  return (v / 1000000).toFixed(2).replace(/\.00$/, "") + "M";
+}
+
+/** Colour-grade the duration: slow requests should be visible without reading. */
+function fmtElapsed(ms) {
+  const s = (ms / 1000).toFixed(2) + "s";
+  const padded = s.padStart(W_ELAPSED);
+  if (!useColor) return padded;
+  if (ms > 30000) return c("31", padded); // red
+  if (ms > 10000) return c("33", padded); // amber
+  return c("32", padded); // green
+}
+
+/** "anthropic/claude-opus-5" → "claude-opus-5" (see design note above). */
+function shortModel(id) {
+  const s = String(id || "?");
+  const slash = s.indexOf("/");
+  return slash === -1 ? s : s.slice(slash + 1);
+}
+
+/**
+ * One line for a completed request.
+ *
+ * @param {object} o
+ * @param {string} o.proto     short protocol tag: "msg" | "chat" | "resp" | "gem" | "img"
+ * @param {string} o.model     gateway model id
+ * @param {number} o.tokens    total tokens
+ * @param {number} o.ms        wall-clock duration
+ * @param {number} [o.keyIndex]
+ * @param {string} [o.stop]    finish reason
+ * @param {number} [o.tools]   tool-call count, omitted when zero
+ * @param {boolean} [o.stream]
+ */
+export function logRequest({ proto, model, tokens, ms, keyIndex, stop, tools, stream }) {
+  const parts = [
+    MARK_OK,
+    c("36", String(proto).padEnd(W_PROTO)),
+    bold(shortModel(model).padEnd(W_MODEL)),
+    dim("→"),
+    String(fmtTokens(tokens)).padStart(W_TOKENS),
+    dim("tok"),
+    fmtElapsed(ms),
+    "",
+    dim(
+      [
+        keyIndex !== undefined ? `key#${keyIndex}` : null,
+        stop || null,
+        tools ? `⚒${tools}` : null,
+        stream ? null : "sync",
+      ]
+        .filter(Boolean)
+        .join(" "),
+    ),
+  ];
+  log.compact.info(parts.join(" "));
+}
+
+/**
+ * One line for a failed request. Replaces the SDK's raw error dump: the status
+ * and code are what an operator acts on, and the full object is available at
+ * debug level via logUpstreamErrorDetail.
+ */
+export function logRequestError({ proto, status, code, message, keyIndex, action }) {
+  const head = `${c("31", "✗")} ${c("36", String(proto).padEnd(W_PROTO))}`;
+  const what = c("31", `${status || "?"}${code ? ` ${code}` : ""}`);
+  const tail = [keyIndex !== undefined ? `key#${keyIndex}` : null, action || null]
+    .filter(Boolean)
+    .join(" → ");
+  log.compact.error(`${head} ${what}${message ? ` ${dim(truncate(message, 90))}` : ""}${tail ? ` ${dim(tail)}` : ""}`);
+}
+
+/** Full error object, debug only — this is the ~40-line dump we removed. */
+export function logUpstreamErrorDetail(scope, err) {
+  log.debug(`${scope} upstream error detail`, { err });
+}
+
+/**
+ * Per-request diagnostics that used to print unconditionally: first-byte
+ * latency, context-management passthrough, salvaged tool calls, client
+ * disconnects. Each is useful when investigating one request and pure noise
+ * across thousands, so they live at debug (`LOG_LEVEL=debug`).
+ */
+export function debugLog(msg, fields) {
+  log.debug(msg, fields);
+}
+
+/** A noteworthy-but-not-fatal condition, in the same compact style. */
+export function logThinkingWarn(msg) {
+  log.compact.warn(`${c("33", "⚠")} ${c("36", "think".padEnd(W_PROTO))} ${dim(msg)}`);
+}
+
+/**
+ * Non-request lifecycle events (key cooldown, pool sync, model catalog) in the
+ * same aligned style, so they interleave cleanly with request lines instead of
+ * each subsystem inventing its own `[prefix]` format.
+ */
+const EVENT_MARK = { info: ["36", " "], warn: ["33", "⚠"], error: ["31", "✗"] };
+
+export function logEvent(level, scope, msg) {
+  const [colour, mark] = EVENT_MARK[level] || EVENT_MARK.info;
+  const prefix = mark === " " ? " " : c(colour, mark);
+  const line = `${prefix} ${c("36", String(scope).padEnd(W_PROTO))} ${dim(msg)}`;
+  (log.compact[level] || log.compact.info)(line);
+}
+
+function truncate(s, n) {
+  const str = String(s);
+  return str.length <= n ? str : str.slice(0, n - 1) + "…";
+}
+
+/** Shared `onError` for streamText/generateText — suppresses the SDK's own
+ * console.error(error) dump. The relay's own handlers report the failure with
+ * context; the raw object only helps when debugging, so it goes to debug. */
+export function silenceSdkError(scope) {
+  return ({ error }) => {
+    log.debug(`${scope} sdk error`, { err: error instanceof Error ? error : new Error(String(error)) });
+  };
+}

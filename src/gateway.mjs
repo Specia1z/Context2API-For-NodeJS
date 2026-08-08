@@ -1,6 +1,7 @@
 import { createGateway, wrapLanguageModel } from "ai";
 import { CONTEXT_GATEWAY_URL, CONTEXT_API_KEYS, ENABLE_SESSION_AFFINITY, AFFINITY_TTL_MS, AFFINITY_MAX_ENTRIES, setModels, resolveModel } from "./config.mjs";
 import { extractUpstreamError } from "./util.mjs";
+import { logEvent, debugLog } from "./core/reqlog.mjs";
 
 // ---------------------------------------------------------------------------
 // Upstream compatibility shim — file-part data encoding
@@ -298,7 +299,7 @@ rebuildGateways(CONTEXT_API_KEYS);
 export function markKeyCooldown(key, reason) {
   if (!key) return;
   cooldownUntil.set(key, Date.now() + KEY_COOLDOWN_MS);
-  console.warn(`[key] cooling down ${maskKey(key)} for ${KEY_COOLDOWN_MS / 1000}s (${reason})`);
+  logEvent("warn", "key", `${maskKey(key)} 冷却 ${KEY_COOLDOWN_MS / 1000}s (${reason})`);
   reportBadKeyToPool(key, reason); // tell the pool to demote the owning account
 }
 
@@ -368,9 +369,9 @@ export async function refreshModels() {
   const models = await fetchUpstreamModels({ all: true });
   if (models) {
     setModels(models);
-    console.log(`[models] live catalog: ${models.length} models from upstream`);
+    logEvent("info", "models", `已加载 ${models.length} 个上游模型`);
   } else {
-    console.warn("[models] upstream catalog unavailable — using fallback list");
+    logEvent("warn", "models", "上游目录不可用，使用兜底列表");
   }
   return models;
 }
@@ -465,9 +466,7 @@ export function nextEntry(sessionId, opts = {}) {
       if (rich && (rc === undefined || rc >= LOW_CREDITS_DRAIN)) {
         _affinity.delete(sessionId);
         affinitySet(sessionId, rich.key);
-        console.log(
-          `[key] proactive rebind session=${sessionId} ${maskKey(bound.key)} (~${Math.round(bc)}cr) → ${maskKey(rich.key)} at ${opts.inputTokens} input tokens`
-        );
+        debugLog(`key 主动迁移 ${maskKey(bound.key)} (~${Math.round(bc)}cr) → ${maskKey(rich.key)} @${opts.inputTokens}tok`);
         return { ...rich, pinned: false };
       }
     }
@@ -586,7 +585,7 @@ let _onQuotaEvent = null;
 export function onUpstreamQuota(cb) { _onQuotaEvent = typeof cb === "function" ? cb : null; }
 function fireQuotaEvent(detail) {
   if (_onQuotaEvent) {
-    try { _onQuotaEvent(detail); } catch (e) { console.warn(`[quota] hook error: ${e.message}`); }
+    try { _onQuotaEvent(detail); } catch (e) { logEvent("warn", "quota", `钩子异常: ${e.message}`); }
   }
 }
 
@@ -633,7 +632,7 @@ export async function runWithFailover(fn, sessionId, routeOpts) {
       }
       if (transientLeft > 0 && isTransientError(status, code, message)) {
         transientLeft--; lastErr = e; i--; // retry without cooling/consuming a slot
-        console.warn(`[key] transient ${code || status} — retrying (${transientLeft} left)`);
+        debugLog(`key 瞬时错误 ${code || status}，重试 (剩 ${transientLeft})`);
         continue;
       }
       if (isKeyLevelError(status, code, message)) markKeyCooldown(entry.key, code || `HTTP ${status}`);
@@ -673,7 +672,7 @@ export async function streamWithFailover(res, fn, sessionId, routeOpts) {
       }
       if (!res.headersSent && transientLeft > 0 && isTransientError(status, code, message)) {
         transientLeft--; lastErr = e; i--;
-        console.warn(`[key] transient ${code || status} — retrying stream (${transientLeft} left)`);
+        debugLog(`key 瞬时错误 ${code || status}，重试流 (剩 ${transientLeft})`);
         continue;
       }
       if (isKeyLevelError(status, code, message)) markKeyCooldown(entry.key, code || `HTTP ${status}`);
@@ -710,7 +709,7 @@ let _backend = null;
 /** Install the key-source backend. @param {object|null} backend */
 export function setKeyBackend(backend) {
   _backend = backend;
-  if (backend) console.log(`[pool] key source: ${backend.describe()}`);
+  if (backend) logEvent("info", "pool", `key 来源: ${backend.describe()}`);
 }
 
 export function keyBackend() {
@@ -750,12 +749,12 @@ export async function refreshKeysFromPool() {
     const before = gateways.length;
     rebuildGateways(merged);
     if (gateways.length !== before) {
-      console.log(`[pool] keys updated: ${poolKeys.length} from pool → ${gateways.length} total (was ${before})`);
+      logEvent("info", "pool", `keys ${before} → ${gateways.length}`);
     }
   } catch (e) {
     // Keep serving the previous key set. Emptying the pool because one refresh
     // failed would turn a transient blip into a full outage.
-    console.error(`[pool] key refresh error: ${e.message}`);
+    logEvent("error", "pool", `key 刷新失败: ${e.message}`);
   }
 }
 
@@ -893,6 +892,6 @@ export async function pushUsageToPool() {
     await _backend.pushUsage({ per_key: perKey, total });
   } catch (e) {
     // Usage is telemetry: losing a push costs a data point, not correctness.
-    console.warn(`[usage] push failed: ${e.message}`);
+    debugLog(`usage 推送失败: ${e.message}`);
   }
 }

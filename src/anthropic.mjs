@@ -30,6 +30,7 @@ import {
   filePart,
   imageFilePart,
 } from "./util.mjs";
+import { logRequest, logRequestError, silenceSdkError, debugLog, logThinkingWarn } from "./core/reqlog.mjs";
 import { resolveModel, resolveThinking, manualCacheEnabled, gatewayCacheOptions, withCacheBreakpoints, CONTEXT_WARN_TOKENS, ENABLE_TURN_GUARD, mergeStopSequences, getModels } from "./config.mjs";
 
 // ---------------------------------------------------------------------------
@@ -346,11 +347,15 @@ function convertToolChoice(toolChoice) {
 /**
  * Warn when the upstream billed for thinking but returned no visible text.
  *
- * Some models (verified: claude-opus-4.8, 5 consecutive runs) return a reasoning
- * block containing ONLY a signature — `text` is empty — while still charging
- * `thinking_tokens`. The client asked for thinking, pays for it, and sees
- * nothing. That is upstream behaviour, not something the relay can fix: the same
- * request against opus-5 returns 123-157 characters of real reasoning.
+ * The upstream sometimes returns a reasoning block containing ONLY a signature
+ * — `text` is empty — while still charging `thinking_tokens`. The client asked
+ * for thinking, pays for it, and sees nothing.
+ *
+ * Observed most often when the task is small enough that the model barely
+ * thinks: `17*23` on opus-4.8 spends ~35 thinking tokens and returns no
+ * summary, while a genuinely hard prompt on the same model returns several
+ * thousand characters. So this is NOT a per-model defect — treat it as "not
+ * enough thinking happened to be worth summarising", not as a broken model.
  *
  * We forward it as-is (fabricating a placeholder would put words in the model's
  * mouth) but log it, because otherwise the only symptom is a silently missing
@@ -362,10 +367,16 @@ function warnEmptyThinking(reasoning, gatewayModel, providerMetadata) {
   const thinkingTokens =
     providerMetadata?.anthropic?.usage?.output_tokens_details?.thinking_tokens ?? 0;
   if (thinkingTokens <= 0) return; // nothing was billed — nothing to flag
-  console.warn(
-    `[thinking] ${gatewayModel} billed ${thinkingTokens} thinking tokens but returned no visible ` +
-      `reasoning text (upstream sent a signature-only block); client will see no thinking block`,
+  logThinkingWarn(
+    `${shortId(gatewayModel)} 计费 ${thinkingTokens} thinking tokens 但无可见思考内容（客户端不会收到 thinking 块）`,
   );
+}
+
+/** "anthropic/claude-opus-5" → "claude-opus-5", matching the request lines. */
+function shortId(id) {
+  const s = String(id || "?");
+  const i = s.indexOf("/");
+  return i === -1 ? s : s.slice(i + 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -387,10 +398,8 @@ async function handleAnthropicSync(_req, res, claudeModel, gatewayModel, genConf
   );
 
   const cmApplied = generateResult.providerMetadata?.anthropic?.contextManagement?.appliedEdits || null;
-  console.log(
-    `[/v1/messages sync] claudeModel=${claudeModel} gatewayModel=${gatewayModel} key=#${keyIndex} tokens=${usage.total} elapsed=${elapsed}s stop=${stopReason}` +
-    (hasToolCalls ? ` tools=${toolCalls.length}` : "")
-  );
+  logRequest({ proto: "msg", model: gatewayModel, tokens: usage.total, ms: Date.now() - t0,
+    keyIndex, stop: stopReason, tools: hasToolCalls ? toolCalls.length : 0 });
   recordUsage(key, usage, gatewayModel, generateResult.providerMetadata);
 
   // Build Anthropic content array. Thinking blocks must come FIRST (before text),
@@ -427,7 +436,7 @@ async function handleAnthropicSync(_req, res, claudeModel, gatewayModel, genConf
         content.push({ type: "tool_use", id: toAnthropicToolId(null), name: c.name, input: c.input });
       }
       stopReason = "tool_use";
-      console.log(`[/v1/messages sync] salvaged ${calls.length} leaked tool call(s) from text: ${calls.map((c) => c.name).join(", ")}`);
+      debugLog(`msg salvaged ${calls.length} leaked tool call(s): ${calls.map((c) => c.name).join(", ")}`);
     }
   }
 
@@ -554,9 +563,7 @@ async function handleAnthropicStream(_req, res, claudeModel, gatewayModel, genCo
         },
       });
       sendSSE(res, "ping", { type: "ping" });
-      console.log(
-        `[/v1/messages stream] claudeModel=${claudeModel} gatewayModel=${gatewayModel} first-byte=${((Date.now() - t0) / 1000).toFixed(2)}s`
-      );
+      debugLog(`msg first-byte ${gatewayModel} ${((Date.now() - t0) / 1000).toFixed(2)}s`);
     };
 
     // Keep the connection alive through a slow first token (see startSseKeepAlive).
@@ -578,7 +585,7 @@ async function handleAnthropicStream(_req, res, claudeModel, gatewayModel, genCo
       if (ptype === "error") {
         if (firstByte && !headersWritten) throw part.error;
         const ue = extractUpstreamError(part.error);
-        console.error(`[/v1/messages stream] mid-stream upstream error: status=${ue.status} code=${ue.code || "?"} msg=${ue.message}`);
+        logRequestError({ proto: "msg", status: ue.status, code: ue.code, message: ue.message, keyIndex, action: "流中断" });
         sendSSE(res, "error", {
           type: "error",
           error: { type: "api_error", message: clientErrorMessage(ue.status, ue.code, ue.message) },
@@ -818,7 +825,7 @@ async function handleAnthropicStream(_req, res, claudeModel, gatewayModel, genCo
         heldText = "";
         salvagedTool = true;
         finalFinishReason = "tool_use";
-        console.log(`[/v1/messages stream] salvaged ${calls.length} leaked tool call(s) from text: ${calls.map((c) => c.name).join(", ")}`);
+        debugLog(`msg salvaged ${calls.length} leaked tool call(s): ${calls.map((c) => c.name).join(", ")}`);
       }
     }
     // Held tail that turned out NOT to be a tool call: flush it as plain text
@@ -836,10 +843,8 @@ async function handleAnthropicStream(_req, res, claudeModel, gatewayModel, genCo
       heldText = "";
     }
 
-    console.log(
-      `[/v1/messages stream] claudeModel=${claudeModel} gatewayModel=${gatewayModel} key=#${keyIndex} tokens=${finalUsage.total} elapsed=${elapsed}s stop=${finalFinishReason}` +
-      (hasToolCalls || salvagedTool ? ` tool_calls=1` : "")
-    );
+    logRequest({ proto: "msg", model: gatewayModel, tokens: finalUsage.total, ms: Date.now() - t0,
+      keyIndex, stop: finalFinishReason, tools: (hasToolCalls || salvagedTool) ? 1 : 0, stream: true });
     recordUsage(key, finalUsage, gatewayModel, providerMeta);
     if (sawReasoningBlock && !sawReasoningText) {
       // Same signature-only case as the sync path, detected across deltas.
@@ -911,7 +916,7 @@ async function handleAnthropicStream(_req, res, claudeModel, gatewayModel, genCo
     stopKeepAlive();
     if (isAbortError(e) || res.destroyed) return; // client left / timeout — nothing to write
     const { status, message, code } = extractUpstreamError(e);
-    console.error(`[/v1/messages stream] upstream error: status=${status} code=${code || "?"} msg=${message}`);
+    logRequestError({ proto: "msg", status, code, message, keyIndex });
     // Headers not yet sent → nothing reached the client; re-throw so
     // streamWithFailover retries the next key instead of writing a dead stream.
     if (!headersWritten) throw e;
@@ -1035,7 +1040,7 @@ export function registerAnthropicRoutes(app) {
     }
 
     if (contextManagement) {
-      console.log(`[ctx-mgmt] context_management 透传: ${JSON.stringify(contextManagement.edits.map((e) => e.type))}`);
+      debugLog(`ctx-mgmt 透传 ${JSON.stringify(contextManagement.edits.map((e) => e.type))}`);
     }
 
     // Translate messages + tools
@@ -1094,6 +1099,11 @@ export function registerAnthropicRoutes(app) {
         ...(mergedStops.length > 0 && { stopSequences: mergedStops }),
         ...(Object.keys(providerOptions).length > 0 && { providerOptions }),
         abortSignal: signal,
+        // The SDK's default onError is console.error(error), which dumps the
+        // whole nested error object (~40 lines) for a single 402. Our own
+        // handlers report the failure with context; keep the raw object at
+        // debug level only.
+        onError: silenceSdkError("msg"),
       };
     };
 
@@ -1126,11 +1136,11 @@ export function registerAnthropicRoutes(app) {
       }
     } catch (e) {
       if (isAbortError(e) || signal.aborted) {
-        console.log(`[/v1/messages] 客户端断开或上游超时,已中止上游请求 (${claudeModel})`);
+        debugLog(`msg 客户端断开/超时，已中止上游 (${claudeModel})`);
         return;
       }
       const { status, message, code } = extractUpstreamError(e);
-      console.error(`[/v1/messages] upstream error: status=${status} code=${code || "?"} msg=${message}`);
+      logRequestError({ proto: "msg", status, code, message });
       if (!res.headersSent) {
         res.status(status).json({
           type: "error",
@@ -1159,7 +1169,7 @@ export function registerAnthropicRoutes(app) {
       const input_tokens = await estimateInputTokens({ system, messages, tools: body.tools });
       res.json({ input_tokens });
     } catch (e) {
-      console.error("[/v1/messages/count_tokens] error:", e.message);
+      logRequestError({ proto: "msg", status: 500, message: e.message, action: "count_tokens" });
       res.json({ input_tokens: 0 });
     }
   });

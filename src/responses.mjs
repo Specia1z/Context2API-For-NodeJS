@@ -21,6 +21,7 @@ import {
   filePart,
   imageFilePart,
 } from "./util.mjs";
+import { logRequest, logRequestError, silenceSdkError, debugLog } from "./core/reqlog.mjs";
 import { resolveModel, manualCacheEnabled, gatewayCacheOptions, withCacheBreakpoints } from "./config.mjs";
 import { convertOpenAITools } from "./openai.mjs";
 
@@ -390,10 +391,8 @@ async function handleResponsesSync(res, reqModel, genConfig, t0, keyInfo, custom
 
   const text = result.text || "";
   const toolCalls = result.toolCalls || [];
-  console.log(
-    `[/v1/responses sync] model=${reqModel} key=#${keyIndex} tokens=${usage.total} elapsed=${elapsed}s` +
-    (toolCalls.length ? ` tool_calls=${toolCalls.length}` : "")
-  );
+  logRequest({ proto: "resp", model: reqModel, tokens: usage.total, ms: Date.now() - t0,
+    keyIndex, tools: toolCalls.length });
 
   const output = [];
   // Reasoning items come first in Responses output. Emit one reasoning item per
@@ -695,7 +694,7 @@ async function handleResponsesStream(res, reqModel, genConfig, t0, keyInfo, cust
       if (ptype === "error") {
         if (!headersWritten) throw part.error;
         const ue = extractUpstreamError(part.error);
-        console.error(`[/v1/responses stream] mid-stream upstream error: status=${ue.status} code=${ue.code || "?"} msg=${ue.message}`);
+        logRequestError({ proto: "resp", status: ue.status, code: ue.code, message: ue.message, keyIndex, action: "流中断" });
         sendEvent("error", { code: "api_error", message: clientErrorMessage(ue.status, ue.code, ue.message) });
         continue;
       }
@@ -703,7 +702,7 @@ async function handleResponsesStream(res, reqModel, genConfig, t0, keyInfo, cust
         firstByte = false;
         stopKeepAlive();
         emitLifecycleStart();
-        console.log(`[/v1/responses stream] model=${reqModel} first-byte=${((Date.now() - t0) / 1000).toFixed(2)}s`);
+        debugLog(`resp first-byte ${reqModel} ${((Date.now() - t0) / 1000).toFixed(2)}s`);
       }
 
       if (ptype === "reasoning-start") {
@@ -774,10 +773,8 @@ async function handleResponsesStream(res, reqModel, genConfig, t0, keyInfo, cust
     recordUsage(key, usage, reqModel, providerMeta);
     const serviceTier = providerMeta?.openai?.serviceTier;
     const elapsed = ((Date.now() - t0) / 1000).toFixed(2);
-    console.log(
-      `[/v1/responses stream] model=${reqModel} key=#${keyIndex} tokens=${usage.total} elapsed=${elapsed}s` +
-      (toolParts.size ? ` tool_calls=${toolParts.size}` : "")
-    );
+    logRequest({ proto: "resp", model: reqModel, tokens: usage.total, ms: Date.now() - t0,
+      keyIndex, tools: toolParts.size, stream: true });
 
     const completed = {
       ...baseResponse("completed", finalOutput),
@@ -797,7 +794,7 @@ async function handleResponsesStream(res, reqModel, genConfig, t0, keyInfo, cust
     stopKeepAlive();
     if (isAbortError(e) || res.destroyed) { if (!headersWritten) throw e; return; }
     const { status, message, code } = extractUpstreamError(e);
-    console.error(`[/v1/responses stream] upstream error: status=${status} code=${code || "?"} msg=${message}`);
+    logRequestError({ proto: "resp", status, code, message, keyIndex });
     if (!headersWritten) throw e;
     if (!res.writableEnded) {
       sendEvent("error", { code: code || String(status), message: clientErrorMessage(status, code, message) });
@@ -816,7 +813,7 @@ async function handleCompactionSync(res, reqModel, genConfig, t0, keyInfo) {
   recordUsage(key, usage, reqModel, result.providerMetadata);
 
   const summary = result.text || "";
-  console.log(`[/v1/responses compact sync] model=${reqModel} key=#${keyIndex} tokens=${usage.total} summary_chars=${summary.length} elapsed=${elapsed}s`);
+  logRequest({ proto: "cmpt", model: reqModel, tokens: usage.total, ms: Date.now() - t0, keyIndex, stop: `${summary.length}ch` });
 
   const compactionItem = {
     type: "compaction_summary",
@@ -885,7 +882,7 @@ async function handleCompactionStream(res, reqModel, genConfig, t0, keyInfo) {
       if (ptype === "error") {
         if (!headersWritten) throw part.error; // pre-first-byte → let streamWithFailover switch keys
         const ue = extractUpstreamError(part.error);
-        console.error(`[/v1/responses compact stream] mid-stream upstream error: status=${ue.status} code=${ue.code || "?"} msg=${ue.message}`);
+        logRequestError({ proto: "cmpt", status: ue.status, code: ue.code, message: ue.message, keyIndex, action: "流中断" });
         sendEvent("error", { code: "api_error", message: clientErrorMessage(ue.status, ue.code, ue.message) });
         continue;
       }
@@ -894,7 +891,7 @@ async function handleCompactionStream(res, reqModel, genConfig, t0, keyInfo) {
         stopKeepAlive();
         sendEvent("response.created", { response: baseResponse("in_progress") });
         sendEvent("response.in_progress", { response: baseResponse("in_progress") });
-        console.log(`[/v1/responses compact stream] model=${reqModel} first-byte=${((Date.now() - t0) / 1000).toFixed(2)}s`);
+        debugLog(`cmpt first-byte ${reqModel} ${((Date.now() - t0) / 1000).toFixed(2)}s`);
       }
       // Accumulate the summary; ignore reasoning (not part of the compaction item).
       if (ptype === "text-delta") summary += part.text || "";
@@ -911,7 +908,7 @@ async function handleCompactionStream(res, reqModel, genConfig, t0, keyInfo) {
     const usage = extractUsage(await streamResult.usage, providerMeta);
     recordUsage(key, usage, reqModel, providerMeta);
     const elapsed = ((Date.now() - t0) / 1000).toFixed(2);
-    console.log(`[/v1/responses compact stream] model=${reqModel} key=#${keyIndex} tokens=${usage.total} summary_chars=${summary.length} elapsed=${elapsed}s`);
+    logRequest({ proto: "cmpt", model: reqModel, tokens: usage.total, ms: Date.now() - t0, keyIndex, stop: `${summary.length}ch`, stream: true });
 
     const compactionItem = {
       type: "compaction_summary",
@@ -938,7 +935,7 @@ async function handleCompactionStream(res, reqModel, genConfig, t0, keyInfo) {
     stopKeepAlive();
     if (isAbortError(e) || res.destroyed) { if (!headersWritten) throw e; return; }
     const { status, message, code } = extractUpstreamError(e);
-    console.error(`[/v1/responses compact stream] upstream error: status=${status} code=${code || "?"} msg=${message}`);
+    logRequestError({ proto: "cmpt", status, code, message, keyIndex });
     if (!headersWritten) throw e;
     if (!res.writableEnded) {
       sendEvent("error", { code: code || String(status), message: clientErrorMessage(status, code, message) });
@@ -1017,8 +1014,8 @@ export function registerResponsesRoutes(app) {
       const dropped = rawTools
         .map((t) => ({ name: (t?.function || t)?.name, type: t?.type }))
         .filter((t) => !t.name || !convertedNames.includes(t.name));
-      console.log(
-        `[/v1/responses] model=${reqModel} tools raw=${rawTools.length} converted=${convertedNames.length}` +
+      debugLog(
+        `resp ${reqModel} tools raw=${rawTools.length} converted=${convertedNames.length}` +
         (convertedNames.length ? ` names=[${convertedNames.join(", ")}]` : "") +
         (customToolNames.size ? ` custom=[${[...customToolNames].join(", ")}]` : "") +
         (dropped.length ? ` DROPPED=${JSON.stringify(dropped)}` : "") +
@@ -1028,7 +1025,7 @@ export function registerResponsesRoutes(app) {
 
     if (isCompaction) {
       const via = forceCompaction ? "/compact endpoint" : "compaction_trigger";
-      console.log(`[/v1/responses] model=${reqModel} compaction (${via}) → emitting single compaction_summary item (stream=${stream})`);
+      debugLog(`resp ${reqModel} compaction (${via}) → 单条 compaction_summary (stream=${stream})`);
     }
 
     if (getGatewayCount() === 0) {
@@ -1059,6 +1056,11 @@ export function registerResponsesRoutes(app) {
         ...(body.top_p !== undefined && { topP: body.top_p }),
         ...(Object.keys(providerOptions).length > 0 && { providerOptions }),
         abortSignal: signal,
+        // The SDK's default onError is console.error(error), which dumps the
+        // whole nested error object (~40 lines) for a single 402. Our own
+        // handlers report the failure with context; keep the raw object at
+        // debug level only.
+        onError: silenceSdkError("resp"),
       };
     };
 
@@ -1081,11 +1083,11 @@ export function registerResponsesRoutes(app) {
       }
     } catch (e) {
       if (isAbortError(e) || signal.aborted) {
-        console.log(`[/v1/responses] 客户端断开或上游超时,已中止上游请求 (${reqModel})`);
+        debugLog(`resp 客户端断开/超时，已中止上游 (${reqModel})`);
         return;
       }
       const { status, message, code } = extractUpstreamError(e);
-      console.error(`[/v1/responses] upstream error: status=${status} code=${code || "?"} msg=${message}`);
+      logRequestError({ proto: "resp", status, code, message });
       if (!res.headersSent) {
         res.status(status).json({
           error: { message: clientErrorMessage(status, code, message), type: openaiErrorType(status), code: code || status },

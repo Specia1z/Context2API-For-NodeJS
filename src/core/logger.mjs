@@ -37,19 +37,30 @@ function ts() {
   return new Date().toISOString();
 }
 
-function emit(level, scope, msg, fields) {
+function emit(level, scope, msg, fields, compact) {
   if (LEVELS[level] < minLevel) return;
   const stream = LEVELS[level] >= LEVELS.warn ? process.stderr : process.stdout;
 
   if (asJson) {
+    // JSON output is unaffected by `compact` — a collector needs the level and
+    // scope regardless of how the terminal renders it.
     stream.write(JSON.stringify({ ts: ts(), level, scope, msg, ...fields }) + "\n");
     return;
   }
 
-  let line = `${ts().slice(11, 23)} `;
-  if (useColor) line += `${COLORS[level]}${level.toUpperCase().padEnd(5)}${RESET} `;
-  else line += `${level.toUpperCase().padEnd(5)} `;
-  line += `[${scope}] ${msg}`;
+  // Compact lines carry their own visual structure (see core/reqlog.mjs) and
+  // are emitted once per request, so the `INFO [scope]` prefix would repeat
+  // identically on every line — 14 columns of pure noise. Sub-second precision
+  // goes too: request durations are logged explicitly in the line itself.
+  let line;
+  if (compact) {
+    line = `${dimText(ts().slice(11, 19))} ${msg}`;
+  } else {
+    line = `${ts().slice(11, 23)} `;
+    if (useColor) line += `${COLORS[level]}${level.toUpperCase().padEnd(5)}${RESET} `;
+    else line += `${level.toUpperCase().padEnd(5)} `;
+    line += `[${scope}] ${msg}`;
+  }
 
   if (fields && Object.keys(fields).length) {
     const pairs = Object.entries(fields)
@@ -60,6 +71,10 @@ function emit(level, scope, msg, fields) {
   stream.write(line + "\n");
 }
 
+function dimText(s) {
+  return useColor ? `\x1b[90m${s}${RESET}` : s;
+}
+
 /**
  * Create a scoped logger.
  *
@@ -68,18 +83,25 @@ function emit(level, scope, msg, fields) {
  * matters at exactly the moment it matters most.
  */
 export function createLogger(scope) {
-  const wrap = (level) => (msg, fields) => {
+  const wrap = (level, compact) => (msg, fields) => {
     if (fields instanceof Error) fields = { err: fields.message, stack: fields.stack };
     else if (fields?.err instanceof Error) {
       fields = { ...fields, err: fields.err.message, stack: fields.err.stack };
     }
-    emit(level, scope, msg, fields);
+    emit(level, scope, msg, fields, compact);
   };
   return {
     debug: wrap("debug"),
     info: wrap("info"),
     warn: wrap("warn"),
     error: wrap("error"),
+    /** Pre-formatted one-liners that supply their own structure — skips the
+     * `LEVEL [scope]` prefix. Used by core/reqlog.mjs for per-request lines. */
+    compact: {
+      info: wrap("info", true),
+      warn: wrap("warn", true),
+      error: wrap("error", true),
+    },
     /** Derive a sub-scope, e.g. log.child("registrar") → "pool.registrar". */
     child: (sub) => createLogger(`${scope}.${sub}`),
   };

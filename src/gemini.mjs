@@ -18,6 +18,7 @@ import {
   startSseKeepAlive,
   filePart,
 } from "./util.mjs";
+import { logRequest, logRequestError, silenceSdkError, debugLog } from "./core/reqlog.mjs";
 import { getModels, RELAY_API_KEY, gatewayCacheOptions } from "./config.mjs";
 
 // ==========================================================================
@@ -232,9 +233,7 @@ async function handleGeminiSync(res, model, gatewayModel, genConfig, t0, keyInfo
   }
   if (parts.length === 0) parts.push({ text: "" });
 
-  console.log(
-    `[/v1beta gemini sync] model=${gatewayModel} key=#${keyIndex} tokens=${usage.total} elapsed=${elapsed}s`
-  );
+  logRequest({ proto: "gem", model: gatewayModel, tokens: usage.total, ms: Date.now() - t0, keyIndex });
 
   res.set("x-key-index", String(keyIndex));
   res.json({
@@ -288,14 +287,14 @@ async function handleGeminiStream(res, model, gatewayModel, genConfig, t0, keyIn
       if (ptype === "error") {
         if (firstByte && !headersWritten) throw part.error;
         const ue = extractUpstreamError(part.error);
-        console.error(`[/v1beta gemini stream] mid-stream error: status=${ue.status} msg=${ue.message}`);
+        logRequestError({ proto: "gem", status: ue.status, code: ue.code, message: ue.message, keyIndex, action: "流中断" });
         send({ error: { code: ue.status, message: clientErrorMessage(ue.status, ue.code, ue.message), status: geminiStatus(ue.status) } });
         continue;
       }
       if (firstByte && (ptype === "text-delta" || ptype === "tool-input-start" || ptype === "file")) {
         firstByte = false;
         stopKeepAlive();
-        console.log(`[/v1beta gemini stream] model=${gatewayModel} first-byte=${((Date.now() - t0) / 1000).toFixed(2)}s`);
+        debugLog(`gem first-byte ${gatewayModel} ${((Date.now() - t0) / 1000).toFixed(2)}s`);
       }
       if (ptype === "text-delta") {
         if (part.text) sendParts([{ text: part.text }]);
@@ -320,7 +319,7 @@ async function handleGeminiStream(res, model, gatewayModel, genConfig, t0, keyIn
     recordUsage(key, usage, gatewayModel, providerMeta);
     stopKeepAlive();
     const elapsed = ((Date.now() - t0) / 1000).toFixed(2);
-    console.log(`[/v1beta gemini stream] model=${gatewayModel} key=#${keyIndex} tokens=${usage.total} elapsed=${elapsed}s`);
+    logRequest({ proto: "gem", model: gatewayModel, tokens: usage.total, ms: Date.now() - t0, keyIndex, stream: true });
 
     // Final chunk: finishReason + usage.
     send({
@@ -333,7 +332,7 @@ async function handleGeminiStream(res, model, gatewayModel, genConfig, t0, keyIn
     stopKeepAlive();
     if (isAbortError(e) || res.destroyed) { if (!headersWritten) throw e; return; }
     const { status, message, code } = extractUpstreamError(e);
-    console.error(`[/v1beta gemini stream] upstream error: status=${status} code=${code || "?"} msg=${message}`);
+    logRequestError({ proto: "gem", status, code, message, keyIndex });
     if (!headersWritten) throw e;
     if (!res.writableEnded) {
       send({ error: { code: status, message: clientErrorMessage(status, code, message), status: geminiStatus(status) } });
@@ -432,6 +431,11 @@ export function registerGeminiRoutes(app) {
         ...(Array.isArray(stop) && stop.length > 0 && { stopSequences: stop }),
         ...(gatewayOpts && { providerOptions: gatewayOpts }),
         abortSignal: signal,
+        // The SDK's default onError is console.error(error), which dumps the
+        // whole nested error object (~40 lines) for a single 402. Our own
+        // handlers report the failure with context; keep the raw object at
+        // debug level only.
+        onError: silenceSdkError("gem"),
       };
     };
 
@@ -449,11 +453,11 @@ export function registerGeminiRoutes(app) {
       }
     } catch (e) {
       if (isAbortError(e) || signal.aborted) {
-        console.log(`[/v1beta gemini] 客户端断开或上游超时,已中止上游请求 (${modelName})`);
+        debugLog(`gem 客户端断开/超时，已中止上游 (${modelName})`);
         return;
       }
       const { status, message, code } = extractUpstreamError(e);
-      console.error(`[/v1beta gemini] upstream error: status=${status} code=${code || "?"} msg=${message}`);
+      logRequestError({ proto: "gem", status, code, message });
       if (!res.headersSent) {
         res.status(status).json({ error: { code: status, message: clientErrorMessage(status, code, message), status: geminiStatus(status) } });
       }

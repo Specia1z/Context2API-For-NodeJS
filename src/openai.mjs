@@ -29,6 +29,7 @@ import {
   startSseKeepAlive,
   imageFilePart,
 } from "./util.mjs";
+import { logRequest, logRequestError, silenceSdkError, debugLog } from "./core/reqlog.mjs";
 import { getModels, resolveModel, CONTEXT_GATEWAY_URL, manualCacheEnabled, gatewayCacheOptions, withCacheBreakpoints } from "./config.mjs";
 import { sentinelStatus } from "./sentinel.mjs";
 // Built from frontend/ by `npm run build:ui` (see scripts/build-ui.mjs).
@@ -214,9 +215,7 @@ async function handleOpenAISync(_req, res, model, genConfig, t0, keyInfo) {
   const finishReason = mapFinishReason(result.finishReason);
   const genId = result.providerMetadata?.gateway?.generationId;
 
-  console.log(
-    `[/v1/chat sync] model=${model} key=#${keyIndex} tokens=${usage.total} elapsed=${elapsed}s finish=${finishReason}`
-  );
+  logRequest({ proto: "chat", model, tokens: usage.total, ms: Date.now() - t0, keyIndex, stop: finishReason });
   recordUsage(key, usage, model, result.providerMetadata);
 
   const text = result.text || "";
@@ -311,9 +310,7 @@ async function handleOpenAIStream(_req, res, model, genConfig, t0, keyInfo) {
       if (firstChunk && (ptype === "text-delta" || ptype === "reasoning-delta" || ptype === "tool-input-start")) {
         firstChunk = false;
         stopKeepAlive();
-        console.log(
-          `[/v1/chat stream] model=${model} first-byte=${((Date.now() - t0) / 1000).toFixed(2)}s`
-        );
+        debugLog(`chat first-byte ${model} ${((Date.now() - t0) / 1000).toFixed(2)}s`);
       }
 
       if (ptype === "text-delta") {
@@ -348,10 +345,8 @@ async function handleOpenAIStream(_req, res, model, genConfig, t0, keyInfo) {
     const usage = extractUsage(await streamResult.usage, providerMeta);
 
     const elapsed = ((Date.now() - t0) / 1000).toFixed(2);
-    console.log(
-      `[/v1/chat stream] model=${model} key=#${keyIndex} tokens=${usage.total} elapsed=${elapsed}s finish=${finishReason}` +
-        (hasToolCalls ? ` tool_calls=${toolIndexById.size}` : "")
-    );
+    logRequest({ proto: "chat", model, tokens: usage.total, ms: Date.now() - t0, keyIndex,
+      stop: finishReason, tools: hasToolCalls ? toolIndexById.size : 0, stream: true });
     recordUsage(key, usage, model, providerMeta);
 
     stopKeepAlive();
@@ -369,7 +364,7 @@ async function handleOpenAIStream(_req, res, model, genConfig, t0, keyInfo) {
     stopKeepAlive();
     if (isAbortError(e) || res.destroyed) { if (!headersWritten) throw e; return; }
     const { status, message, code } = extractUpstreamError(e);
-    console.error(`[/v1/chat stream] upstream error: status=${status} code=${code || "?"} msg=${message}`);
+    logRequestError({ proto: "chat", status, code, message, keyIndex });
     if (!headersWritten) throw e;
     if (!res.writableEnded) {
       res.write(
@@ -514,7 +509,7 @@ export function registerOpenAIRoutes(app) {
     const hasTools = Object.keys(aiTools).length > 0;
 
     if (hasTools) {
-      console.log(`[/v1/chat] model=${model} tools=${Object.keys(aiTools).length} (native tool calling)`);
+      debugLog(`chat ${model} tools=${Object.keys(aiTools).length} (native tool calling)`);
     }
 
     const { signal, cleanup } = abortSignalForRequest(res);
@@ -539,6 +534,11 @@ export function registerOpenAIRoutes(app) {
         ...(stop && { stopSequences: Array.isArray(stop) ? stop : [stop] }),
         ...(gatewayOpts && { providerOptions: gatewayOpts }),
         abortSignal: signal,
+        // The SDK's default onError is console.error(error), which dumps the
+        // whole nested error object (~40 lines) for a single 402. Our own
+        // handlers report the failure with context; keep the raw object at
+        // debug level only.
+        onError: silenceSdkError("chat"),
       };
     };
 
@@ -557,11 +557,11 @@ export function registerOpenAIRoutes(app) {
       }
     } catch (e) {
       if (isAbortError(e) || signal.aborted) {
-        console.log(`[/v1/chat] 客户端断开或上游超时,已中止上游请求 (${model})`);
+        debugLog(`chat 客户端断开/超时，已中止上游 (${model})`);
         return;
       }
       const { status, message, code } = extractUpstreamError(e);
-      console.error(`[/v1/chat] upstream error: status=${status} code=${code || "?"} msg=${message}`);
+      logRequestError({ proto: "chat", status, code, message });
       if (!res.headersSent) {
         res.status(status).json({
           error: { message: clientErrorMessage(status, code, message), type: openaiErrorType(status), code: code || status },
@@ -607,7 +607,7 @@ export function registerOpenAIRoutes(app) {
         });
         const elapsed = ((Date.now() - t0) / 1000).toFixed(2);
         const images = result.images?.length ? result.images : (result.image ? [result.image] : []);
-        console.log(`[/v1/images] model=${model} key=#${entry.keyIndex} n=${images.length} elapsed=${elapsed}s`);
+        logRequest({ proto: "img", model, tokens: 0, ms: Date.now() - t0, keyIndex: entry.keyIndex, stop: `n=${images.length}` });
         recordUsage(entry.key, { prompt: 0, completion: 0, total: 0 }, model, result.providerMetadata);
         res.set("x-key-index", String(entry.keyIndex));
         res.json({
@@ -617,7 +617,7 @@ export function registerOpenAIRoutes(app) {
       }, sessionId, { drain: true }); // one-shot, no prompt cache → eat tail credits
     } catch (e) {
       const { status, message, code } = extractUpstreamError(e);
-      console.error(`[/v1/images] upstream error: status=${status} code=${code || "?"} msg=${message}`);
+      logRequestError({ proto: "img", status, code, message });
       if (!res.headersSent) {
         res.status(status).json({
           error: { message: clientErrorMessage(status, code, message), type: openaiErrorType(status), code: code || status },
