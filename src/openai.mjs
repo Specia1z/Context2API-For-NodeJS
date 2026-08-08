@@ -215,8 +215,8 @@ async function handleOpenAISync(_req, res, model, genConfig, t0, keyInfo) {
   const finishReason = mapFinishReason(result.finishReason);
   const genId = result.providerMetadata?.gateway?.generationId;
 
-  logRequest({ proto: "chat", model, tokens: usage.total, ms: Date.now() - t0, keyIndex, stop: finishReason });
-  recordUsage(key, usage, model, result.providerMetadata);
+  const cost = recordUsage(key, usage, model, result.providerMetadata);
+  logRequest({ proto: "chat", model, tokens: usage.total, ms: Date.now() - t0, keyIndex, stop: finishReason, ...cost });
 
   const text = result.text || "";
   const allToolCalls = (result.toolCalls || []).map((tc) => ({
@@ -345,9 +345,9 @@ async function handleOpenAIStream(_req, res, model, genConfig, t0, keyInfo) {
     const usage = extractUsage(await streamResult.usage, providerMeta);
 
     const elapsed = ((Date.now() - t0) / 1000).toFixed(2);
+    const cost = recordUsage(key, usage, model, providerMeta);
     logRequest({ proto: "chat", model, tokens: usage.total, ms: Date.now() - t0, keyIndex,
-      stop: finishReason, tools: hasToolCalls ? toolIndexById.size : 0, stream: true });
-    recordUsage(key, usage, model, providerMeta);
+      stop: finishReason, tools: hasToolCalls ? toolIndexById.size : 0, stream: true, ...cost });
 
     stopKeepAlive();
     sendChunk(
@@ -607,8 +607,8 @@ export function registerOpenAIRoutes(app) {
         });
         const elapsed = ((Date.now() - t0) / 1000).toFixed(2);
         const images = result.images?.length ? result.images : (result.image ? [result.image] : []);
-        logRequest({ proto: "img", model, tokens: 0, ms: Date.now() - t0, keyIndex: entry.keyIndex, stop: `n=${images.length}` });
-        recordUsage(entry.key, { prompt: 0, completion: 0, total: 0 }, model, result.providerMetadata);
+        const cost = recordUsage(entry.key, { prompt: 0, completion: 0, total: 0 }, model, result.providerMetadata);
+        logRequest({ proto: "img", model, tokens: 0, ms: Date.now() - t0, keyIndex: entry.keyIndex, stop: `n=${images.length}`, ...cost });
         res.set("x-key-index", String(entry.keyIndex));
         res.json({
           created: Math.floor(Date.now() / 1000),

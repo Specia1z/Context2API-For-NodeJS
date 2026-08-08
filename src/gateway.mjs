@@ -848,6 +848,9 @@ export function recordUsage(key, usage, model, providerMetadata) {
   if (cr !== undefined) {
     keyCredits.set(key, Math.max(0, cr - cost));
   }
+  // Returned so the request log can show what this call actually cost. Callers
+  // that only want the accounting side effect can ignore it.
+  return { usd, estimated: realUsd === undefined };
 }
 
 /** Count requests across all keys (for stats). */

@@ -214,7 +214,7 @@ async function handleGeminiSync(res, model, gatewayModel, genConfig, t0, keyInfo
   const result = await generateText(genConfig);
   const elapsed = ((Date.now() - t0) / 1000).toFixed(2);
   const usage = extractUsage(result.usage, result.providerMetadata);
-  recordUsage(key, usage, gatewayModel, result.providerMetadata);
+  const cost = recordUsage(key, usage, gatewayModel, result.providerMetadata);
 
   const parts = [];
   if (result.text) parts.push({ text: result.text });
@@ -233,7 +233,7 @@ async function handleGeminiSync(res, model, gatewayModel, genConfig, t0, keyInfo
   }
   if (parts.length === 0) parts.push({ text: "" });
 
-  logRequest({ proto: "gem", model: gatewayModel, tokens: usage.total, ms: Date.now() - t0, keyIndex });
+  logRequest({ proto: "gem", model: gatewayModel, tokens: usage.total, ms: Date.now() - t0, keyIndex, ...cost });
 
   res.set("x-key-index", String(keyIndex));
   res.json({
@@ -316,10 +316,10 @@ async function handleGeminiStream(res, model, gatewayModel, genConfig, t0, keyIn
     const providerMeta = await streamResult.providerMetadata;
     const usage = extractUsage(await streamResult.usage, providerMeta);
     const finishReason = geminiFinishReason(await streamResult.finishReason);
-    recordUsage(key, usage, gatewayModel, providerMeta);
+    const cost = recordUsage(key, usage, gatewayModel, providerMeta);
     stopKeepAlive();
     const elapsed = ((Date.now() - t0) / 1000).toFixed(2);
-    logRequest({ proto: "gem", model: gatewayModel, tokens: usage.total, ms: Date.now() - t0, keyIndex, stream: true });
+    logRequest({ proto: "gem", model: gatewayModel, tokens: usage.total, ms: Date.now() - t0, keyIndex, stream: true, ...cost });
 
     // Final chunk: finishReason + usage.
     send({

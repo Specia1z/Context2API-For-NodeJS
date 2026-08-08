@@ -387,12 +387,12 @@ async function handleResponsesSync(res, reqModel, genConfig, t0, keyInfo, custom
   const result = await generateText(genConfig);
   const elapsed = ((Date.now() - t0) / 1000).toFixed(2);
   const usage = extractUsage(result.usage, result.providerMetadata);
-  recordUsage(key, usage, reqModel, result.providerMetadata);
+  const cost = recordUsage(key, usage, reqModel, result.providerMetadata);
 
   const text = result.text || "";
   const toolCalls = result.toolCalls || [];
   logRequest({ proto: "resp", model: reqModel, tokens: usage.total, ms: Date.now() - t0,
-    keyIndex, tools: toolCalls.length });
+    keyIndex, tools: toolCalls.length, ...cost });
 
   const output = [];
   // Reasoning items come first in Responses output. Emit one reasoning item per
@@ -770,11 +770,11 @@ async function handleResponsesStream(res, reqModel, genConfig, t0, keyInfo, cust
 
     const providerMeta = await streamResult.providerMetadata;
     const usage = extractUsage(await streamResult.usage, providerMeta);
-    recordUsage(key, usage, reqModel, providerMeta);
+    const cost = recordUsage(key, usage, reqModel, providerMeta);
     const serviceTier = providerMeta?.openai?.serviceTier;
     const elapsed = ((Date.now() - t0) / 1000).toFixed(2);
     logRequest({ proto: "resp", model: reqModel, tokens: usage.total, ms: Date.now() - t0,
-      keyIndex, tools: toolParts.size, stream: true });
+      keyIndex, tools: toolParts.size, stream: true, ...cost });
 
     const completed = {
       ...baseResponse("completed", finalOutput),
@@ -810,10 +810,10 @@ async function handleCompactionSync(res, reqModel, genConfig, t0, keyInfo) {
   const result = await generateText(genConfig);
   const elapsed = ((Date.now() - t0) / 1000).toFixed(2);
   const usage = extractUsage(result.usage, result.providerMetadata);
-  recordUsage(key, usage, reqModel, result.providerMetadata);
+  const cost = recordUsage(key, usage, reqModel, result.providerMetadata);
 
   const summary = result.text || "";
-  logRequest({ proto: "cmpt", model: reqModel, tokens: usage.total, ms: Date.now() - t0, keyIndex, stop: `${summary.length}ch` });
+  logRequest({ proto: "cmpt", model: reqModel, tokens: usage.total, ms: Date.now() - t0, keyIndex, stop: `${summary.length}ch`, ...cost });
 
   const compactionItem = {
     type: "compaction_summary",
@@ -906,9 +906,9 @@ async function handleCompactionStream(res, reqModel, genConfig, t0, keyInfo) {
 
     const providerMeta = await streamResult.providerMetadata;
     const usage = extractUsage(await streamResult.usage, providerMeta);
-    recordUsage(key, usage, reqModel, providerMeta);
+    const cost = recordUsage(key, usage, reqModel, providerMeta);
     const elapsed = ((Date.now() - t0) / 1000).toFixed(2);
-    logRequest({ proto: "cmpt", model: reqModel, tokens: usage.total, ms: Date.now() - t0, keyIndex, stop: `${summary.length}ch`, stream: true });
+    logRequest({ proto: "cmpt", model: reqModel, tokens: usage.total, ms: Date.now() - t0, keyIndex, stop: `${summary.length}ch`, stream: true, ...cost });
 
     const compactionItem = {
       type: "compaction_summary",

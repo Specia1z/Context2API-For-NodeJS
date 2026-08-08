@@ -396,9 +396,9 @@ async function handleAnthropicSync(_req, res, claudeModel, gatewayModel, genConf
   );
 
   const cmApplied = generateResult.providerMetadata?.anthropic?.contextManagement?.appliedEdits || null;
+  const cost = recordUsage(key, usage, gatewayModel, generateResult.providerMetadata);
   logRequest({ proto: "msg", model: gatewayModel, tokens: usage.total, ms: Date.now() - t0,
-    keyIndex, stop: stopReason, tools: hasToolCalls ? toolCalls.length : 0 });
-  recordUsage(key, usage, gatewayModel, generateResult.providerMetadata);
+    keyIndex, stop: stopReason, tools: hasToolCalls ? toolCalls.length : 0, ...cost });
 
   // Build Anthropic content array. Thinking blocks must come FIRST (before text),
   // and each must carry its provider signature so multi-turn requests validate.
@@ -840,9 +840,9 @@ async function handleAnthropicStream(_req, res, claudeModel, gatewayModel, genCo
       heldText = "";
     }
 
+    const cost = recordUsage(key, finalUsage, gatewayModel, providerMeta);
     logRequest({ proto: "msg", model: gatewayModel, tokens: finalUsage.total, ms: Date.now() - t0,
-      keyIndex, stop: finalFinishReason, tools: (hasToolCalls || salvagedTool) ? 1 : 0, stream: true });
-    recordUsage(key, finalUsage, gatewayModel, providerMeta);
+      keyIndex, stop: finalFinishReason, tools: (hasToolCalls || salvagedTool) ? 1 : 0, stream: true, ...cost });
     if (sawReasoningBlock && !sawReasoningText) {
       // Same signature-only case as the sync path, detected across deltas.
       warnEmptyThinking([{ text: "" }], gatewayModel, providerMeta);

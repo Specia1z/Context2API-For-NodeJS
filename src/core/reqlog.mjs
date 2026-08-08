@@ -36,6 +36,7 @@ const W_PROTO = 4;
 const W_MODEL = 17;
 const W_TOKENS = 8;
 const W_ELAPSED = 7;
+const W_COST = 11;   // fits "~$0.000029" and "    $12.50"
 
 /** Status column. Success prints a blank so the model column stays aligned with
  * ✗ / ⚠ lines — a ragged first column defeats the point of the table. */
@@ -59,6 +60,27 @@ function fmtElapsed(ms) {
   return c("32", padded); // green
 }
 
+/**
+ * Per-request cost in USD.
+ *
+ * The value is the gateway's own authoritative figure
+ * (`providerMetadata.gateway.cost`) — verified present on this upstream for
+ * both Anthropic and Google models, reported as a USD string like "0.000029".
+ * The relay only falls back to a local price-table estimate when the field is
+ * missing, and marks that case with a leading "~".
+ *
+ * Significant digits scale with magnitude rather than the unit, because real
+ * requests span four orders: a 13-token haiku call costs $0.000029 while a
+ * 375k-token opus call costs dollars. A fixed `toFixed(2)` would print the
+ * cheap one as `$0.00` — losing exactly the signal that shows caching working.
+ */
+function fmtCost(usd) {
+  if (!(usd > 0)) return "";
+  if (usd < 0.01) return `$${usd.toFixed(6)}`;
+  if (usd < 1) return `$${usd.toFixed(4)}`;
+  return `$${usd.toFixed(2)}`;
+}
+
 /** "anthropic/claude-opus-5" → "claude-opus-5" (see design note above). */
 function shortModel(id) {
   const s = String(id || "?");
@@ -78,8 +100,12 @@ function shortModel(id) {
  * @param {string} [o.stop]    finish reason
  * @param {number} [o.tools]   tool-call count, omitted when zero
  * @param {boolean} [o.stream]
+ * @param {number} [o.usd]     request cost; omitted when unknown
+ * @param {boolean} [o.estimated] true when usd came from the local price table
+ *                                rather than the gateway's reported figure
  */
-export function logRequest({ proto, model, tokens, ms, keyIndex, stop, tools, stream }) {
+export function logRequest({ proto, model, tokens, ms, keyIndex, stop, tools, stream, usd, estimated }) {
+  const cost = fmtCost(usd);
   const parts = [
     MARK_OK,
     c("36", String(proto).padEnd(W_PROTO)),
@@ -88,7 +114,9 @@ export function logRequest({ proto, model, tokens, ms, keyIndex, stop, tools, st
     String(fmtTokens(tokens)).padStart(W_TOKENS),
     dim("tok"),
     fmtElapsed(ms),
-    "",
+    // "~" marks a locally estimated cost so it is never mistaken for the
+    // gateway's authoritative figure.
+    c("35", `${estimated && cost ? "~" : " "}${cost}`.padStart(W_COST)),
     dim(
       [
         keyIndex !== undefined ? `key#${keyIndex}` : null,
