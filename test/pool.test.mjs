@@ -1,0 +1,331 @@
+/**
+ * Store + migration + proxy-pool tests.
+ *
+ * These are offline (in-memory SQLite, unreachable proxies) and safe to run
+ * anywhere: `node --test test/pool.test.mjs`.
+ */
+import { test, describe } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { Store, Status, ProxyState, maskKey } from "../src/pool/store.mjs";
+import { migrate } from "../src/pool/migrate.mjs";
+import { ProxyPool, validate, parseList, redact, dispatcherFor } from "../src/pool/proxy.mjs";
+
+const OLD_DB = "../account-pool/backend/data/pool.db";
+
+function seeded() {
+  const s = new Store(":memory:");
+  const a = s.createAccount({ email: "a@x.com", password: "pw" });
+  Object.assign(a, {
+    ctx_key: "ctx_abcdefgh_1234", org_id: "org", credits: 600, status: Status.ACTIVE,
+  });
+  s.updateAccount(a);
+  return { s, a };
+}
+
+describe("store", () => {
+  test("active key queries respect the credit floor", () => {
+    const { s, a } = seeded();
+    assert.deepEqual(s.activeKeys(5), [a.ctx_key]);
+    assert.deepEqual(s.activeKeys(601), [], "above-balance floor should exclude");
+    s.close();
+  });
+
+  test("exhausted accounts are never exported", () => {
+    const { s, a } = seeded();
+    s.setStatus(a.id, Status.EXHAUSTED);
+    assert.deepEqual(s.activeKeys(0), []);
+    s.close();
+  });
+
+  test("touchKey records last_used_at (new in v2)", () => {
+    const { s, a } = seeded();
+    assert.equal(s.getAccount(a.id).last_used_at, null);
+    s.touchKey(a.ctx_key);
+    assert.ok(s.getAccount(a.id).last_used_at, "last_used_at should be set");
+    s.close();
+  });
+
+  /**
+   * The relay reports a since-boot total. A value that DROPS means the relay
+   * restarted, and the whole new reading is the delta — otherwise a restart
+   * would rewind the lifetime figure or double-count it.
+   */
+  test("cost_usd accumulates across relay restarts", () => {
+    const s = new Store(":memory:");
+    const push = (c) => s.upsertKeyUsage([{ maskedKey: "k", costUsd: c }]);
+    push(1.5);
+    assert.equal(s.sumCostUsd(), 1.5, "first push must not be discarded");
+    push(2.0);
+    assert.equal(s.sumCostUsd(), 2.0);
+    push(0.3); // counter reset
+    assert.equal(Number(s.sumCostUsd().toFixed(2)), 2.3);
+    push(0.9);
+    assert.equal(Number(s.sumCostUsd().toFixed(2)), 2.9);
+    s.close();
+  });
+
+  test("countCreatedSince includes failures", () => {
+    const s = new Store(":memory:");
+    const a = s.createAccount({ email: "f@x.com", password: "p" });
+    s.setStatus(a.id, Status.FAILED, "boom");
+    // A failed registration still burned a mailbox and an exit IP, so the
+    // autofill daily cap must charge for it.
+    assert.equal(s.countCreatedSince("1970-01-01 00:00:00"), 1);
+    assert.equal(s.countCreatedSince("2999-01-01 00:00:00"), 0);
+    s.close();
+  });
+
+  test("restoreFundedExhausted revives only funded rows", () => {
+    const s = new Store(":memory:");
+    for (const [email, credits] of [["rich@x", 600], ["poor@x", 0]]) {
+      const a = s.createAccount({ email, password: "p" });
+      Object.assign(a, { credits, status: Status.EXHAUSTED, ctx_key: "ctx_" + email });
+      s.updateAccount(a);
+    }
+    assert.equal(s.restoreFundedExhausted(5), 1);
+    assert.equal(s.stats().active, 1);
+    s.close();
+  });
+
+  test("maskKey is stable (usage rows are keyed by it)", () => {
+    assert.equal(maskKey("ctx_abcdefgh_ijklmnop"), "ctx_abcdefgh…mnop");
+    assert.equal(maskKey("short"), "short");
+    assert.equal(maskKey(""), "");
+  });
+});
+
+describe("migration", { skip: existsSync(OLD_DB) ? false : "old pool.db not present" }, () => {
+  test("is idempotent and preserves balances", () => {
+    const s = new Store(":memory:");
+    const first = migrate(OLD_DB, s, { log() {} });
+    const stats = s.stats();
+    assert.ok(first.accounts.inserted > 0, "should import something");
+    assert.equal(stats.total, first.accounts.inserted);
+
+    const second = migrate(OLD_DB, s, { log() {} });
+    assert.equal(second.accounts.inserted, 0, "re-run must not duplicate");
+    assert.deepEqual(s.stats(), stats, "totals must be unchanged after re-run");
+    s.close();
+  });
+
+  test("links usage rows to accounts via ctx_key", () => {
+    const s = new Store(":memory:");
+    const r = migrate(OLD_DB, s, { log() {} });
+    if (r.keyUsage.migrated > 0) {
+      // The old schema joined usage↔accounts by re-deriving a masked string in
+      // two languages; v2 resolves it once into account_id.
+      assert.ok(r.keyUsage.linked > 0, "expected at least one usage row to link");
+    }
+    s.close();
+  });
+
+  test("dry run writes nothing", () => {
+    const s = new Store(":memory:");
+    migrate(OLD_DB, s, { dryRun: true, log() {} });
+    assert.equal(s.stats().total, 0);
+    s.close();
+  });
+});
+
+describe("proxy pool", () => {
+  test("validate accepts supported schemes and rejects others", () => {
+    for (const ok of ["http://1.2.3.4:8080", "socks5://1.2.3.4:1080", "socks5h://h:1080"]) {
+      assert.equal(validate(ok).ok, true, ok);
+    }
+    assert.equal(validate("ftp://1.2.3.4:21").ok, false);
+    assert.equal(validate("not a url").ok, false);
+  });
+
+  test("redact hides credentials", () => {
+    assert.match(redact("http://user:secret@1.2.3.4:8080/"), /\*\*\*/);
+    assert.doesNotMatch(redact("http://user:secret@1.2.3.4:8080/"), /secret/);
+  });
+
+  test("parseList dedupes and trims", () => {
+    assert.deepEqual(parseList(" a://1 , b://2 \n b://2 "), ["a://1", "b://2"]);
+    assert.deepEqual(parseList(""), []);
+  });
+
+  test("disabled pool always goes direct", () => {
+    const s = new Store(":memory:");
+    const p = new ProxyPool(s, { enabled: false });
+    p.add("socks5://10.0.0.1:1080");
+    assert.equal(p.next().proxy, null);
+    s.close();
+  });
+
+  test("falls back to direct when no proxy is usable", () => {
+    const s = new Store(":memory:");
+    const p = new ProxyPool(s, { enabled: true });
+    // Degrading to direct beats stalling registration entirely.
+    assert.equal(p.next().proxy, null);
+    s.close();
+  });
+
+  test("rotates round-robin", () => {
+    const s = new Store(":memory:");
+    const p = new ProxyPool(s, { enabled: true });
+    p.add("socks5://10.0.0.1:1080");
+    p.add("socks5://10.0.0.2:1080");
+    const seen = [p.next().proxy.url, p.next().proxy.url, p.next().proxy.url];
+    assert.equal(seen[0], seen[2], "should cycle back");
+    assert.notEqual(seen[0], seen[1], "should advance");
+    s.close();
+  });
+
+  /** The specific Go-version bug this rewrite fixes. */
+  test("a failed proxy leaves the rotation until its cooldown expires", () => {
+    const s = new Store(":memory:");
+    const p = new ProxyPool(s, { enabled: true, cooldownSec: 300 });
+    p.add("socks5://10.0.0.1:1080");
+    p.add("socks5://10.0.0.2:1080");
+    const bad = s.listProxies()[0];
+    p.report(bad, false);
+    const usable = s.listProxies({ onlyUsable: true }).map((x) => x.url);
+    assert.equal(usable.length, 1);
+    assert.ok(!usable.includes(bad.url), "cooling proxy must not be dispatched");
+    s.close();
+  });
+
+  /**
+   * A flat cooldown means a permanently broken proxy rejoins the rotation on a
+   * fixed cycle forever, burning one real registration attempt each time.
+   */
+  test("cooldown grows exponentially with the failure streak", () => {
+    const s = new Store(":memory:");
+    const p = new ProxyPool(s, { enabled: true, cooldownSec: 10, maxCooldownSec: 300, maxFailures: 0 });
+    p.add("socks5://a:1080");
+    const seen = [];
+    for (let i = 0; i < 4; i++) {
+      p.report(s.listProxies()[0], false);
+      const row = s.listProxies()[0];
+      seen.push(Math.round((new Date(row.cooldown_until + "Z") - Date.now()) / 1000));
+    }
+    // 10 → 20 → 40 → 80 (allowing a second of clock slop)
+    assert.ok(seen[1] >= seen[0] * 2 - 2, `expected doubling, got ${seen}`);
+    assert.ok(seen[3] >= seen[0] * 8 - 4, `expected 8x by the 4th failure, got ${seen}`);
+    s.close();
+  });
+
+  test("cooldown is capped", () => {
+    const s = new Store(":memory:");
+    const p = new ProxyPool(s, { enabled: true, cooldownSec: 60, maxCooldownSec: 120, maxFailures: 0 });
+    p.add("socks5://a:1080");
+    for (let i = 0; i < 8; i++) p.report(s.listProxies()[0], false);
+    const secs = Math.round((new Date(s.listProxies()[0].cooldown_until + "Z") - Date.now()) / 1000);
+    assert.ok(secs <= 125, `cooldown ${secs}s exceeded the 120s cap`);
+    s.close();
+  });
+
+  test("a success clears the streak and the cooldown", () => {
+    const s = new Store(":memory:");
+    const p = new ProxyPool(s, { enabled: true, cooldownSec: 60 });
+    p.add("socks5://a:1080");
+    p.report(s.listProxies()[0], false);
+    p.report(s.listProxies()[0], false);
+    assert.equal(s.listProxies()[0].consecutive_failures, 2);
+    // A proxy that merely hit a rate limit must not be punished for history.
+    p.report(s.listProxies()[0], true);
+    const row = s.listProxies()[0];
+    assert.equal(row.consecutive_failures, 0);
+    assert.equal(row.cooldown_until, null);
+    assert.equal(s.listProxies({ onlyUsable: true }).length, 1);
+    s.close();
+  });
+
+  /**
+   * Falling back to direct here would send every registration out of the host's
+   * own IP — exactly what the pool exists to prevent.
+   */
+  test("uses the soonest-recovering proxy instead of going direct", () => {
+    const s = new Store(":memory:");
+    const p = new ProxyPool(s, { enabled: true, cooldownSec: 60, maxFailures: 0 });
+    p.add("socks5://a:1080");
+    p.add("socks5://b:1080");
+    s.listProxies().forEach((x) => p.report(x, false));
+    assert.equal(s.listProxies({ onlyUsable: true }).length, 0, "all should be cooling");
+
+    const pick = p.next();
+    assert.ok(pick.proxy, "must not fall back to a direct connection");
+    assert.match(pick.label, /冷却中/);
+    s.close();
+  });
+
+  test("still goes direct when nothing is configured at all", () => {
+    const s = new Store(":memory:");
+    const p = new ProxyPool(s, { enabled: true });
+    assert.equal(p.next().proxy, null);
+    s.close();
+  });
+
+  test("auto-disables after repeated consecutive failures", () => {
+    const s = new Store(":memory:");
+    const p = new ProxyPool(s, { enabled: true, cooldownSec: 10, maxFailures: 3 });
+    p.add("socks5://a:1080");
+    for (let i = 0; i < 3; i++) p.report(s.listProxies()[0], false);
+    assert.equal(s.listProxies()[0].enabled, 0, "should be auto-disabled");
+    // A disabled proxy is not a rotation candidate even as a fallback.
+    assert.equal(p.next().proxy, null);
+    s.close();
+  });
+
+  test("resetCooldown puts proxies straight back into rotation", () => {
+    const s = new Store(":memory:");
+    const p = new ProxyPool(s, { enabled: true, cooldownSec: 600, maxFailures: 0 });
+    p.add("socks5://a:1080");
+    p.add("socks5://b:1080");
+    s.listProxies().forEach((x) => p.report(x, false));
+    assert.equal(s.listProxies({ onlyUsable: true }).length, 0);
+    assert.equal(p.resetCooldown(), 2);
+    assert.equal(s.listProxies({ onlyUsable: true }).length, 2);
+    s.close();
+  });
+
+  test("a healthy check clears an active cooldown", async () => {
+    const s = new Store(":memory:");
+    const p = new ProxyPool(s, { enabled: true, cooldownSec: 600, maxFailures: 0, log() {} });
+    p.add("socks5://127.0.0.1:9");
+    p.report(s.listProxies()[0], false);
+    assert.ok(s.listProxies()[0].cooldown_until, "should be cooling");
+    // Simulate the probe succeeding: direct evidence outranks an old penalty.
+    s.recordProxyCheck(s.listProxies()[0].id, { state: ProxyState.ALIVE, exitIp: "1.2.3.4", latencyMs: 10 });
+    const row = s.listProxies()[0];
+    assert.equal(row.cooldown_until, null);
+    assert.equal(row.consecutive_failures, 0);
+    await p.close();
+    s.close();
+  });
+
+  test("dispatcherFor builds distinct agents per scheme", () => {
+    // Guards the two call-shape traps: Socks5ProxyAgent takes the URL
+    // positionally and must NOT receive a `connect` option.
+    assert.equal(dispatcherFor(null).constructor.name, "Agent");
+    assert.equal(dispatcherFor("http://1.2.3.4:8080").constructor.name, "ProxyAgent");
+    assert.equal(dispatcherFor("socks5://1.2.3.4:1080").constructor.name, "Socks5ProxyAgent");
+  });
+
+  /**
+   * Regression guard for the worst failure mode found during the rewrite:
+   * bridging socks-proxy-agent via `new Agent({connect: socksAgent})` was
+   * silently ignored by undici, so traffic went DIRECT and an unreachable proxy
+   * health-checked as "alive". Every registration then shared one exit IP while
+   * believing it was rotating.
+   */
+  test("unreachable proxies are marked dead, not alive", async () => {
+    const s = new Store(":memory:");
+    const p = new ProxyPool(s, { enabled: true, log() {} });
+    p.add("socks5://127.0.0.1:9"); // discard port: nothing listening
+    p.add("http://127.0.0.1:9");
+    const r = await p.checkAll();
+    assert.equal(r.alive, 0, `expected 0 alive, got ${JSON.stringify(r.results)}`);
+    for (const res of r.results) {
+      assert.match(res.error, /ECONNREFUSED|ETIMEDOUT|timeout/i, `unhelpful error: ${res.error}`);
+    }
+    assert.equal(s.listProxies({ onlyUsable: true }).length, 0);
+    assert.equal(s.listProxies()[0].state, ProxyState.DEAD);
+    assert.equal(p.pruneDead(), 2);
+    await p.close();
+    s.close();
+  });
+});

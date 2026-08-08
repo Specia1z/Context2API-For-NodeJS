@@ -1,0 +1,373 @@
+/**
+ * Registration orchestration: mailbox → signup → key → credits, in bulk.
+ *
+ * Structure:
+ *   registerOne  — one account, one pipeline, every step persisted
+ *   registerBatch— N accounts with bounded concurrency and per-item retry
+ *   JobRunner    — a single detached batch with live progress events
+ *
+ * Design decisions that came out of the previous implementations:
+ *
+ *   - The DB row is created BEFORE the first network call. A crash mid-signup
+ *     then leaves a visible `pending`/`failed` row instead of a burned mailbox
+ *     with no trace, which is what makes partial failures diagnosable.
+ *
+ *   - Concurrency is bounded by a semaphore AND spaced by a launch gap.
+ *     The semaphore caps parallelism; the gap smooths the initial burst, which
+ *     is what actually trips upstream rate limiting. (Measured: 20 simultaneous
+ *     signup POSTs drew no 429, but that is one probe, not a guarantee — the
+ *     gap is cheap insurance.)
+ *
+ *   - A fatal error breaks the retry loop immediately. Retrying a bad mail
+ *     credential or an exhausted proxy pool just multiplies the damage; only
+ *     transient failures earn a second attempt.
+ *
+ *   - The job runs on a detached context. Closing the browser (which kills the
+ *     SSE stream) must not cancel work that is spending real money.
+ */
+import { randomBytes, randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
+import { Status } from "./store.mjs";
+import { ContextClient, isTransient } from "./contextai.mjs";
+import { randomLocalPart } from "./mail.mjs";
+import { Semaphore, sleep, retry } from "../core/concurrency.mjs";
+import { createLogger } from "../core/logger.mjs";
+
+const log = createLogger("pool.registrar");
+
+/** Standard grant for a fresh context.ai account — sizes target-mode batches. */
+export const CREDITS_PER_ACCOUNT = 600;
+/** Gateway pricing unit: credits per USD. */
+export const CREDITS_PER_USD = 200;
+
+/** Minimum spacing between launches, to smooth a burst into a stream. */
+const LAUNCH_SPACING_MS = 400;
+
+/** Errors that must not be retried — retrying cannot possibly help. */
+class FatalError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "FatalError";
+    this.fatal = true;
+  }
+}
+
+function randomPassword() {
+  // Mixed classes: upstream rejects weak passwords.
+  const base = randomBytes(12).toString("base64url");
+  return `Aa1!${base}`;
+}
+
+/**
+ * Register a single account end-to-end.
+ *
+ * @param {object} deps  {store, mail, proxies, config}
+ * @param {(step: string, detail?: object) => void} [onStep]
+ * @param {AbortSignal} [signal]
+ * @returns {Promise<object>} the persisted, active account row
+ */
+export async function registerOne(deps, { onStep = () => {}, signal } = {}) {
+  const { store, mail, proxies, config } = deps;
+  const step = (name, detail) => {
+    onStep(name, detail);
+    log.debug(`步骤: ${name}`, detail);
+  };
+
+  // 1. Mailbox first: if this fails there is nothing to persist yet.
+  step("mailbox");
+  let mailbox;
+  try {
+    mailbox = await mail.createMailbox(randomLocalPart());
+  } catch (err) {
+    // A mail outage or bad credential will fail identically for every account —
+    // fatal so the batch stops instead of burning through the whole run.
+    throw new FatalError(`创建邮箱失败: ${err.message}`);
+  }
+
+  // 2. Persist immediately, so a crash after this point is still visible.
+  const password = config.accountPassword || randomPassword();
+  const name = `user_${randomBytes(3).toString("hex")}`;
+  let account = store.createAccount({ email: mailbox.address, password, name });
+
+  const fail = (stage, err) => {
+    store.setStatus(account.id, Status.FAILED, `${stage}: ${err.message}`.slice(0, 500));
+    return err;
+  };
+
+  // 3. One egress per account: rotating mid-signup would look like a session
+  //    hijack to the upstream's fraud checks.
+  const { proxy, dispatcher, label } = proxies.next();
+  step("egress", { via: label });
+
+  const client = new ContextClient({
+    dispatcher,
+    powEnabled: config.powEnabled,
+    signal,
+    // Injectable so the whole pipeline can run against a mock upstream. Without
+    // this the only way to exercise registration is to spend real credits.
+    ...(config.baseUrl ? { baseUrl: config.baseUrl } : {}),
+    ...(config.backoffBaseMs ? { backoffBaseMs: config.backoffBaseMs, backoffMaxMs: config.backoffMaxMs } : {}),
+  });
+
+  try {
+    step("sign-up");
+    const user = await client.signUp(mailbox.address, password, name);
+
+    if (!config.skipOtp) {
+      step("otp");
+      const otp = await mail.waitForOtp(mailbox, {
+        timeoutMs: config.otpTimeoutSec * 1000,
+        signal,
+      });
+      step("verify");
+      await client.verifyEmail(mailbox.address, otp);
+    }
+
+    step("sign-in");
+    const session = await client.signIn(mailbox.address, password);
+
+    step("bootstrap");
+    const bs = await client.bootstrap();
+
+    step("create-key");
+    const created = await client.createApiKey(bs.agentId, config.keyName);
+
+    // 4. Credits are informational — a failure here must not discard a
+    //    perfectly good key that we just paid a mailbox to obtain.
+    step("credits");
+    let credits = CREDITS_PER_ACCOUNT;
+    try {
+      credits = await client.checkCredits(bs.orgId);
+    } catch (err) {
+      log.warn("积分查询失败（不影响注册）", { email: mailbox.address, err: err.message });
+    }
+
+    Object.assign(account, {
+      user_id: user?.id ?? "",
+      session_token: session?.token ?? "",
+      session_cookies: client.sessionCookies(),
+      org_id: bs.orgId,
+      workspace_id: bs.workspaceId,
+      agent_id: bs.agentId,
+      ctx_key: created.key,
+      credits,
+      status: Status.ACTIVE,
+      error: "",
+    });
+    store.updateAccount(account);
+    proxies.report(proxy, true);
+    step("done", { email: mailbox.address, credits });
+    return account;
+  } catch (err) {
+    // Blame the egress only for transport-level trouble. A 400 from a malformed
+    // payload is our bug, and cooling a healthy proxy for it would slowly
+    // starve the rotation.
+    proxies.report(proxy, !isTransient(err));
+    throw fail(err.step ?? "register", err);
+  }
+}
+
+/**
+ * Register `count` accounts with bounded concurrency and per-account retry.
+ *
+ * @param {object} deps
+ * @param {number} count
+ * @param {{concurrency?: number, maxRetries?: number, signal?: AbortSignal,
+ *          onProgress?: Function, onLog?: Function}} [opts]
+ */
+export async function registerBatch(deps, count, {
+  concurrency = 3,
+  maxRetries = 2,
+  signal,
+  onProgress = () => {},
+  onLog = () => {},
+} = {}) {
+  const sem = new Semaphore(concurrency);
+  const summary = { total: count, succeeded: 0, failed: 0 };
+  let lastLaunch = 0;
+
+  const spaceLaunch = async () => {
+    const wait = lastLaunch + LAUNCH_SPACING_MS - Date.now();
+    lastLaunch = Date.now() + Math.max(0, wait);
+    if (wait > 0) await sleep(wait, signal);
+  };
+
+  const one = async (index) => {
+    const label = `#${index + 1}/${count}`;
+    try {
+      const account = await retry(
+        async (attempt) => {
+          if (signal?.aborted) throw new FatalError("已取消");
+          if (attempt > 0) onLog(`${label} 第 ${attempt + 1} 次尝试`);
+          await spaceLaunch();
+          return registerOne(deps, {
+            signal,
+            onStep: (step, detail) => onProgress({ index, label, status: "running", step, ...detail }),
+          });
+        },
+        {
+          retries: maxRetries,
+          baseMs: 3000,
+          maxMs: 30_000,
+          signal,
+          // Never retry a fatal (mail down, cancelled) — it will fail the same
+          // way every time and just delays the batch finishing.
+          shouldRetry: (e) => !e?.fatal && isTransient(e),
+          onRetry: ({ attempt, delayMs, error }) =>
+            onLog(`${label} 失败(${error.message.slice(0, 80)})，${Math.round(delayMs / 1000)}s 后重试 [${attempt}/${maxRetries}]`),
+        },
+      );
+      summary.succeeded++;
+      onProgress({ index, label, status: "success", email: account.email, credits: account.credits });
+      onLog(`${label} ✅ ${account.email} (${account.credits} 积分)`);
+      return account;
+    } catch (err) {
+      summary.failed++;
+      onProgress({ index, label, status: "failed", error: err.message });
+      onLog(`${label} ❌ ${err.message.slice(0, 160)}`);
+      if (err?.fatal) throw err; // abort the whole batch
+      return null;
+    }
+  };
+
+  onLog(`开始注册 ${count} 个账号 (并发 ${concurrency})`);
+  try {
+    await Promise.all(Array.from({ length: count }, (_, i) => sem.run(() => one(i))));
+  } catch (err) {
+    onLog(`⛔ 批量注册中止: ${err.message}`);
+  }
+  onLog(`完成: 成功 ${summary.succeeded}, 失败 ${summary.failed}`);
+  return summary;
+}
+
+/**
+ * A single detached registration job with live progress.
+ *
+ * Single-slot by design: two concurrent batches would contend for the same
+ * egress pool and mail provider while each believing it owns the concurrency
+ * budget. The shared slot is also what lets automatic top-up and a manual UI
+ * run coexist safely — whoever holds it wins, the other backs off.
+ */
+export class JobRunner extends EventEmitter {
+  constructor(deps) {
+    super();
+    this.deps = deps;
+    this.state = { id: null, running: false, mode: null, total: 0, done: 0, succeeded: 0, failed: 0 };
+    this.controller = null;
+    /** Replay buffer so a reconnecting client can catch up mid-job. */
+    this.events = [];
+    this.maxEvents = 2000;
+    this.seq = 0;
+  }
+
+  get running() {
+    return this.state.running;
+  }
+
+  snapshot() {
+    return { ...this.state };
+  }
+
+  #publish(event, data) {
+    const e = { seq: this.seq++, event, data, ts: Date.now() };
+    this.events.push(e);
+    if (this.events.length > this.maxEvents) this.events.splice(0, this.events.length - this.maxEvents);
+    this.emit("event", e);
+  }
+
+  /** Buffered history — lets a late subscriber replay before going live. */
+  backlog() {
+    return [...this.events];
+  }
+
+  /**
+   * Start a count-mode batch.
+   * @returns {boolean} false if a job already holds the slot
+   */
+  start(count, { concurrency, maxRetries } = {}) {
+    return this.#launch("count", { total: count }, (signal, hooks) =>
+      registerBatch(this.deps, count, { concurrency, maxRetries, signal, ...hooks }),
+    );
+  }
+
+  /**
+   * Start a target-mode job: keep registering until active credits reach
+   * `targetCredits`. Re-checks the live balance between rounds so failed or
+   * short registrations are automatically topped up.
+   */
+  startTarget(targetCredits, { concurrency, maxRetries, maxRounds = 30, roundCap = 100 } = {}) {
+    return this.#launch("target", { targetCredits }, async (signal, hooks) => {
+      let stale = 0;
+      for (let round = 1; round <= maxRounds; round++) {
+        if (signal.aborted) return;
+        const current = this.deps.store.stats().credits;
+        this.state.currentCredits = current;
+        if (current >= targetCredits) {
+          hooks.onLog(`✅ 已达目标: ${current} ≥ ${targetCredits} 积分`);
+          return;
+        }
+        const gap = targetCredits - current;
+        const need = Math.min(roundCap, Math.max(1, Math.ceil(gap / CREDITS_PER_ACCOUNT)));
+        this.state.total = this.state.done + need;
+        hooks.onLog(`第 ${round} 轮: ${current}/${targetCredits} 积分，缺口 ${gap}，本轮注册 ${need} 个`);
+
+        await registerBatch(this.deps, need, { concurrency, maxRetries, signal, ...hooks });
+
+        const after = this.deps.store.stats().credits;
+        if (after <= current) {
+          // Two unproductive rounds means something systemic is wrong
+          // (rate limited, mail dead). Continuing just burns mailboxes.
+          if (++stale >= 2) {
+            hooks.onLog("⚠ 连续两轮无新增积分，停止（可能持续失败或被限流）");
+            return;
+          }
+        } else {
+          stale = 0;
+        }
+      }
+      hooks.onLog(`⚠ 达到最大轮数 ${maxRounds}，停止`);
+    });
+  }
+
+  #launch(mode, extra, work) {
+    if (this.state.running) return false;
+    const id = randomUUID().slice(0, 8);
+    this.controller = new AbortController();
+    this.state = {
+      id, running: true, mode, total: 0, done: 0, succeeded: 0, failed: 0,
+      startedAt: Date.now(), ...extra,
+    };
+    this.events = [];
+    this.seq = 0;
+    this.#publish("start", { id, mode, ...extra });
+
+    const hooks = {
+      onProgress: (p) => {
+        if (p.status === "success") { this.state.succeeded++; this.state.done++; }
+        else if (p.status === "failed") { this.state.failed++; this.state.done++; }
+        this.#publish("progress", p);
+      },
+      onLog: (line) => this.#publish("log", { line }),
+    };
+
+    // Detached on purpose: the browser closing must not cancel paid work.
+    Promise.resolve(work(this.controller.signal, hooks))
+      .catch((err) => {
+        log.error("注册任务异常", { err });
+        this.#publish("log", { line: `任务异常: ${err.message}` });
+      })
+      .finally(() => {
+        this.state.running = false;
+        this.state.endedAt = Date.now();
+        this.controller = null;
+        this.#publish("done", this.snapshot());
+      });
+
+    return true;
+  }
+
+  cancel() {
+    this.controller?.abort();
+    return this.state.running;
+  }
+}
