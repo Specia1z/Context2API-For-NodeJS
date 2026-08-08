@@ -271,14 +271,6 @@ WantedBy=multi-user.target
 
 ---
 
-## ⚠️ 已知问题
-
-- **OpenAI / Gemini 端点的思考内容不回显** — `/v1/chat/completions` 未读取请求里的 `reasoning` 参数；Gemini 端点请求与响应两侧均未处理思考内容。Anthropic 端点正常。
-- **Responses 端点思考内容不回显** — 请求参数被映射为 OpenAI 形状的 provider options，指向 Claude 模型时不生效。
-- **上游文件部件兼容垫片** — AI SDK v7 发送带标签的 `data` 联合类型，上游仍按 V3 扁平格式校验，`src/gateway.mjs` 中有一层临时转换。上游升级后应移除，`scripts/probe-filepart.mjs` 可用于判定。
-
----
-
 ## 📚 文档
 
 - [`.env.example`](.env.example) — 全部配置项（含中文注释）
