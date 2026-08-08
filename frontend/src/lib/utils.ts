@@ -30,16 +30,38 @@ export function fmtDuration(ms: number): string {
   return `${Math.floor(h / 24)}天${h % 24}小时`;
 }
 
+/**
+ * Parse a timestamp coming from either the pool DB or a JS epoch.
+ *
+ * SQLite writes `datetime('now')`, which is UTC but formatted as
+ * "2026-08-08 20:30:20" — no `T`, no `Z`. `new Date()` treats that shape as
+ * LOCAL time, so on a GMT+8 host every account timestamp was read 8 hours in
+ * the future: "最近使用" showed times that had not happened yet, and relTime
+ * rendered them as "8小时后".
+ *
+ * Appending `Z` (after normalising the space to `T`) tells the parser what the
+ * backend actually meant. Numbers and already-ISO strings pass through, since
+ * those carry their own zone.
+ */
+function parseTs(ts: number | string): number {
+  if (typeof ts === "number") return ts;
+  // "YYYY-MM-DD HH:MM:SS" — the SQLite shape, UTC but unmarked.
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(ts)) {
+    return new Date(ts.replace(" ", "T") + "Z").getTime();
+  }
+  return new Date(ts).getTime();
+}
+
 export function fmtTime(ts: number | string | null | undefined): string {
   if (!ts) return "-";
-  const d = new Date(ts);
-  if (Number.isNaN(d.getTime())) return "-";
-  return d.toLocaleString("zh-CN", { hour12: false });
+  const t = parseTs(ts);
+  if (Number.isNaN(t)) return "-";
+  return new Date(t).toLocaleString("zh-CN", { hour12: false });
 }
 
 export function relTime(ts: number | string | null | undefined): string {
   if (!ts) return "从未";
-  const d = new Date(ts).getTime();
+  const d = parseTs(ts);
   if (Number.isNaN(d)) return "从未";
   const diff = Date.now() - d;
   if (diff < 0) return fmtDuration(-diff) + "后";

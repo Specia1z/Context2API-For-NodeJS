@@ -33,8 +33,32 @@ export function configureLogging({ level, format } = {}) {
   }
 }
 
+/**
+ * Machine timestamp: full ISO-8601 in UTC.
+ *
+ * JSON output keeps UTC on purpose — a log collector aggregates across hosts
+ * in different zones, and an unqualified local time cannot be ordered against
+ * anything. The `Z` suffix makes the offset explicit.
+ */
 function ts() {
   return new Date().toISOString();
+}
+
+/**
+ * Human timestamp: HH:MM:SS in the machine's LOCAL zone.
+ *
+ * Pretty output previously sliced `toISOString()`, which is UTC — so on a
+ * GMT+8 host every line read 8 hours behind the wall clock. Nothing was
+ * mismatched internally, but it made logs impossible to line up against
+ * anything else the operator was looking at (a client-side error, a screenshot
+ * timestamp, "what happened just now"). Terminal logs are read by a person
+ * sitting in one timezone; that is the one place local time is the right call.
+ */
+function localTime(withMillis = false) {
+  const d = new Date();
+  const p = (n, w = 2) => String(n).padStart(w, "0");
+  const base = `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  return withMillis ? `${base}.${p(d.getMilliseconds(), 3)}` : base;
 }
 
 function emit(level, scope, msg, fields, compact) {
@@ -54,9 +78,9 @@ function emit(level, scope, msg, fields, compact) {
   // goes too: request durations are logged explicitly in the line itself.
   let line;
   if (compact) {
-    line = `${dimText(ts().slice(11, 19))} ${msg}`;
+    line = `${dimText(localTime())} ${msg}`;
   } else {
-    line = `${ts().slice(11, 23)} `;
+    line = `${localTime(true)} `;
     if (useColor) line += `${COLORS[level]}${level.toUpperCase().padEnd(5)}${RESET} `;
     else line += `${level.toUpperCase().padEnd(5)} `;
     line += `[${scope}] ${msg}`;
