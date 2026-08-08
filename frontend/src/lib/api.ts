@@ -98,6 +98,101 @@ const put = <T,>(p: string, body: unknown) =>
   request<T>(p, { method: "PUT", body: JSON.stringify(body) });
 const del = <T,>(p: string) => request<T>(p, { method: "DELETE" });
 
+/** One decoded delta from a streaming chat completion. */
+export interface ChatStreamDelta {
+  content?: string;
+  /** Extended-thinking text. The relay forwards it as `reasoning_content`,
+   *  the de-facto field used by DeepSeek / Zhipu / OpenRouter. */
+  reasoning?: string;
+  finishReason?: string;
+  usage?: { total_tokens?: number };
+}
+
+/**
+ * Stream /v1/chat/completions.
+ *
+ * `request()` is not reused here because it buffers the whole body via
+ * res.json() — which defeats streaming entirely. This reads the body as it
+ * arrives and parses SSE frames incrementally.
+ *
+ * @returns an abort function; calling it cancels the in-flight request.
+ */
+export function chatStream(
+  body: unknown,
+  onDelta: (d: ChatStreamDelta) => void,
+  onDone: (err?: Error) => void,
+): () => void {
+  const controller = new AbortController();
+  const token = getToken();
+
+  (async () => {
+    try {
+      const res = await fetch("/v1/chat/completions", {
+        method: "POST",
+        signal: controller.signal,
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ ...(body as object), stream: true }),
+      });
+
+      if (!res.ok) {
+        // Errors come back as a normal JSON body even on a streaming request.
+        let msg = `HTTP ${res.status}`;
+        try {
+          const j = await res.json();
+          msg = j?.error?.message ?? j?.message ?? msg;
+        } catch { /* keep the status line */ }
+        throw new Error(msg);
+      }
+      if (!res.body) throw new Error("响应没有可读流");
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+
+        // SSE frames are separated by a blank line. Keep the trailing partial
+        // frame in the buffer — chunk boundaries do not respect frames.
+        const frames = buf.split("\n\n");
+        buf = frames.pop() ?? "";
+
+        for (const frame of frames) {
+          const line = frame.split("\n").find((l) => l.startsWith("data:"));
+          if (!line) continue;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === "[DONE]") continue;
+          try {
+            const json = JSON.parse(payload);
+            const choice = json.choices?.[0];
+            const delta = choice?.delta ?? {};
+            onDelta({
+              content: delta.content,
+              reasoning: delta.reasoning_content,
+              finishReason: choice?.finish_reason ?? undefined,
+              usage: json.usage,
+            });
+          } catch {
+            // A malformed frame must not kill the stream.
+          }
+        }
+      }
+      onDone();
+    } catch (e: any) {
+      // An abort is a user action, not a failure.
+      if (e?.name === "AbortError") onDone();
+      else onDone(e instanceof Error ? e : new Error(String(e)));
+    }
+  })();
+
+  return () => controller.abort();
+}
+
 // ---------- types ----------
 
 export interface Stats {
@@ -258,6 +353,7 @@ export const api = {
   models: () =>
     get<{ data: Array<{ id: string; owned_by?: string; name?: string; type?: string }> }>("/v1/models"),
   chat: (body: unknown) => post<any>("/v1/chat/completions", body),
+  chatStream,
 };
 
 /** Subscribe to the registration SSE stream. Returns an unsubscribe fn. */

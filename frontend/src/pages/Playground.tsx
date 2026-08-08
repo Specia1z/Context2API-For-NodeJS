@@ -1,12 +1,13 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { api } from "@/lib/api";
-import { usePoll, useAction } from "@/lib/hooks";
+import { usePoll } from "@/lib/hooks";
 import {
   Card, CardBody, CardHeader, CardTitle, StatusBadge, Button, Empty, Spinner,
 } from "@/components/shared";
 import { cn } from "@/lib/utils";
 import {
   Search, Send, Copy, Check, X, Terminal, Zap, AlertTriangle, Clock, Hash,
+  Brain, ChevronRight, Square,
 } from "lucide-react";
 
 /**
@@ -39,10 +40,14 @@ export default function Playground({ notify }: { notify: (k: "ok" | "err", t: st
   const [model, setModel] = useState("anthropic/claude-haiku-4.5");
   const [prompt, setPrompt] = useState("用一句话解释什么是 API 网关");
   const [reply, setReply] = useState("");
+  const [reasoning, setReasoning] = useState("");
+  const [reasoningOpen, setReasoningOpen] = useState(true);
+  const [thinkOn, setThinkOn] = useState(false);
+  const [streaming, setStreaming] = useState(false);
   const [meta, setMeta] = useState<{ tokens: number; ms: number; finish?: string } | null>(null);
   const [errorMsg, setErrorMsg] = useState("");
   const [copied, setCopied] = useState(false);
-  const { busy, run } = useAction((m) => notify("err", m));
+  const abortRef = useRef<null | (() => void)>(null);
 
   const all = models?.data ?? [];
 
@@ -69,37 +74,66 @@ export default function Playground({ notify }: { notify: (k: "ok" | "err", t: st
   const selectedUnsupported = !!selected && !isChatModel(selected);
   const hiddenCount = all.length - all.filter(isChatModel).length;
 
-  const send = () =>
-    run(async () => {
-      setReply("");
-      setMeta(null);
-      setErrorMsg("");
-      const t0 = performance.now();
-      try {
-        const res = await api.chat({
-          model,
-          messages: [{ role: "user", content: prompt }],
-          max_tokens: 512,
-        });
-        setReply(res?.choices?.[0]?.message?.content ?? "(空响应)");
-        setMeta({
-          tokens: res?.usage?.total_tokens ?? 0,
-          ms: Math.round(performance.now() - t0),
-          finish: res?.choices?.[0]?.finish_reason,
-        });
-      } catch (e: any) {
-        // Render the upstream message inline rather than only as a toast: the
-        // whole point of this page is diagnosing why a model misbehaves, and a
-        // toast disappears before you can read a 400.
-        setErrorMsg(e?.message ?? String(e));
-        setMeta({ tokens: 0, ms: Math.round(performance.now() - t0) });
-        throw e;
-      }
-    });
+  /** Body shared by the request and the copyable curl command. */
+  const requestBody = () => ({
+    model,
+    messages: [{ role: "user", content: prompt }],
+    max_tokens: 1024,
+    // Only sent when the toggle is on. The relay maps this onto whichever
+    // shape the target provider understands (anthropic.thinking vs
+    // openai.reasoningEffort) — see src/openai.mjs.
+    ...(thinkOn && { reasoning: { effort: "low" } }),
+  });
+
+  const send = () => {
+    setReply("");
+    setReasoning("");
+    setMeta(null);
+    setErrorMsg("");
+    setReasoningOpen(true);
+    setStreaming(true);
+
+    const t0 = performance.now();
+    let tokens = 0;
+    let finish: string | undefined;
+
+    abortRef.current = api.chatStream(
+      requestBody(),
+      (d) => {
+        // Appended per delta rather than accumulated in a local — React needs
+        // the state update to render each chunk as it lands.
+        if (d.reasoning) setReasoning((r) => r + d.reasoning);
+        if (d.content) setReply((c) => c + d.content);
+        if (d.finishReason) finish = d.finishReason;
+        if (d.usage?.total_tokens) tokens = d.usage.total_tokens;
+      },
+      (err) => {
+        setStreaming(false);
+        abortRef.current = null;
+        setMeta({ tokens, ms: Math.round(performance.now() - t0), finish });
+        if (err) {
+          // Rendered inline as well as toasted: this page exists to diagnose
+          // failures, and a toast disappears before a 400 can be read.
+          setErrorMsg(err.message);
+          notify("err", err.message);
+        } else {
+          // Collapse the reasoning once the answer is in — it has served its
+          // purpose and the answer should be what is on screen.
+          setReasoningOpen(false);
+        }
+      },
+    );
+  };
+
+  const stop = () => {
+    abortRef.current?.();
+    abortRef.current = null;
+    setStreaming(false);
+  };
 
   const curl = `curl ${location.origin}/v1/chat/completions \\
   -H "Content-Type: application/json" \\
-  -d '${JSON.stringify({ model, messages: [{ role: "user", content: prompt }] })}'`;
+  -d '${JSON.stringify(requestBody())}'`;
 
   const copyCurl = async () => {
     await navigator.clipboard.writeText(curl);
@@ -240,14 +274,36 @@ export default function Playground({ notify }: { notify: (k: "ok" | "err", t: st
               onKeyDown={(e) => {
                 // Ctrl/Cmd+Enter sends — the convention for a multiline field
                 // where plain Enter must still insert a newline.
-                if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && prompt.trim() && !busy) send();
+                if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && prompt.trim() && !streaming) send();
               }}
             />
 
             <div className="flex flex-wrap items-center gap-3">
-              <Button variant="primary" loading={busy} onClick={send} disabled={!prompt.trim()}>
-                <Send className="size-3.5" /> 发送
-              </Button>
+              {streaming ? (
+                <Button variant="danger" onClick={stop}>
+                  <Square className="size-3.5" /> 停止
+                </Button>
+              ) : (
+                <Button variant="primary" onClick={send} disabled={!prompt.trim()}>
+                  <Send className="size-3.5" /> 发送
+                </Button>
+              )}
+              {/* Thinking is opt-in: it costs extra tokens and most models
+                  ignore the flag entirely, so defaulting it on would bill for
+                  nothing on the majority of the catalog. */}
+              <button
+                onClick={() => setThinkOn(!thinkOn)}
+                disabled={streaming}
+                className={cn(
+                  "flex items-center gap-1.5 rounded-md border px-2 py-1 text-[12px] transition-colors disabled:opacity-50",
+                  thinkOn
+                    ? "border-primary/40 bg-primary/10 text-primary"
+                    : "text-muted-foreground hover:text-foreground",
+                )}
+                title="启用扩展思考（仅部分模型支持）"
+              >
+                <Brain className="size-3.5" /> 思考
+              </button>
               <span className="text-[11px] text-muted-foreground">⌘/Ctrl + Enter</span>
               {meta && !errorMsg && (
                 <div className="ml-auto flex items-center gap-3 text-[11px] text-muted-foreground">
@@ -264,12 +320,45 @@ export default function Playground({ notify }: { notify: (k: "ok" | "err", t: st
               )}
             </div>
 
+            {/*
+              Reasoning renders in its own collapsible block ABOVE the answer,
+              mirroring the order the model produces it. It auto-expands while
+              streaming so you can watch it think, then collapses once the
+              answer arrives — the thinking is process, the answer is result.
+            */}
+            {reasoning && (
+              <div className="overflow-hidden rounded-lg border border-primary/20 bg-primary/[0.03]">
+                <button
+                  onClick={() => setReasoningOpen(!reasoningOpen)}
+                  className="flex w-full items-center gap-1.5 px-3 py-2 text-left transition-colors hover:bg-primary/5"
+                >
+                  <ChevronRight className={cn(
+                    "size-3.5 text-primary transition-transform",
+                    reasoningOpen && "rotate-90",
+                  )} />
+                  <Brain className="size-3.5 text-primary" />
+                  <span className="text-[12px] font-medium text-primary">思考过程</span>
+                  <span className="tnum text-[11px] text-muted-foreground">
+                    {reasoning.length} 字
+                  </span>
+                  {streaming && !reply && (
+                    <span className="ml-auto flex items-center gap-1 text-[11px] text-muted-foreground">
+                      <span className="pulse-live size-1.5 rounded-full bg-primary" /> 思考中
+                    </span>
+                  )}
+                </button>
+                {reasoningOpen && (
+                  <div className="max-h-[240px] overflow-y-auto border-t border-primary/15 px-3 py-2">
+                    <div className="whitespace-pre-wrap text-[12px] leading-relaxed text-muted-foreground">
+                      {reasoning}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="min-h-[220px] rounded-lg border bg-muted/30 p-3">
-              {busy ? (
-                <span className="flex items-center gap-2 text-[13px] text-muted-foreground">
-                  <Spinner /> 请求中…
-                </span>
-              ) : errorMsg ? (
+              {errorMsg ? (
                 <div className="space-y-1.5">
                   <div className="flex items-center gap-1.5 text-[12px] font-medium text-destructive">
                     <AlertTriangle className="size-3.5" /> 请求失败
@@ -280,7 +369,17 @@ export default function Playground({ notify }: { notify: (k: "ok" | "err", t: st
                   </pre>
                 </div>
               ) : reply ? (
-                <div className="whitespace-pre-wrap text-[13px] leading-relaxed">{reply}</div>
+                <div className="whitespace-pre-wrap text-[13px] leading-relaxed">
+                  {reply}
+                  {/* Caret marks the live edge of the stream. */}
+                  {streaming && (
+                    <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse bg-primary align-middle" />
+                  )}
+                </div>
+              ) : streaming ? (
+                <span className="flex items-center gap-2 text-[13px] text-muted-foreground">
+                  <Spinner /> {reasoning ? "思考中…" : "等待响应…"}
+                </span>
               ) : (
                 <div className="flex h-full min-h-[196px] flex-col items-center justify-center gap-2">
                   <Terminal className="size-6 text-muted-foreground/30" />

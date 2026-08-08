@@ -30,7 +30,7 @@ import {
   imageFilePart,
 } from "./util.mjs";
 import { logRequest, logRequestError, silenceSdkError, debugLog } from "./core/reqlog.mjs";
-import { getModels, resolveModel, CONTEXT_GATEWAY_URL, manualCacheEnabled, gatewayCacheOptions, withCacheBreakpoints } from "./config.mjs";
+import { getModels, resolveModel, CONTEXT_GATEWAY_URL, manualCacheEnabled, gatewayCacheOptions, withCacheBreakpoints, resolveThinking } from "./config.mjs";
 import { sentinelStatus } from "./sentinel.mjs";
 // Built from frontend/ by `npm run build:ui` (see scripts/build-ui.mjs).
 import { ADMIN_HTML } from "./ui/bundle.mjs";
@@ -516,13 +516,48 @@ export function registerOpenAIRoutes(app) {
 
     const { signal, cleanup } = abortSignalForRequest(res);
 
+    // Reasoning / extended thinking.
+    //
+    // The gateway documents a top-level `reasoning` option and an OpenAI-style
+    // `reasoning: {effort}` request field, but probing this upstream showed
+    // neither produces reasoning output on Anthropic models — only the native
+    // providerOptions.anthropic.thinking shape does (same model, same prompt:
+    // openai.reasoningEffort → 0 chars, anthropic.thinking → 190 chars).
+    //
+    // So the client's request is normalised into whichever shape the target
+    // model's provider actually understands: Anthropic models get `thinking`
+    // (via resolveThinking, which also handles the adaptive/enabled split that
+    // differs per model), OpenAI-family models get reasoningEffort.
+    const reasoningOpts = (() => {
+      const r = body.reasoning;
+      if (!r || typeof r !== "object") return undefined;
+      if (r.enabled === false || r.effort === "none") return undefined;
+
+      if (/^anthropic\//.test(model) || /claude/i.test(model)) {
+        // max_tokens maps to a budget; effort maps to adaptive/enabled.
+        const thinking = resolveThinking(
+          r.max_tokens
+            ? { type: "enabled", budget_tokens: r.max_tokens }
+            : { type: "enabled", budget_tokens: 2048 },
+          model,
+        );
+        return thinking ? { anthropic: { thinking } } : undefined;
+      }
+      if (r.effort) {
+        // reasoningSummary is required alongside effort for some OpenAI models
+        // to emit anything at all; "auto" is the safe default.
+        return { openai: { reasoningEffort: r.effort, reasoningSummary: r.summary || "auto" } };
+      }
+      return undefined;
+    })();
+
     const buildConfig = (gw) => {
       // Prompt caching. manual: fold `system` into a cached system message +
       // mark the tail (cacheControl is Anthropic-specific; other providers
       // ignore it). auto: the gateway inserts breakpoints itself. off: neither.
       const cacheOn = manualCacheEnabled();
       const outMessages = cacheOn ? withCacheBreakpoints(effectiveSystem, chatMessages) : chatMessages;
-      const gatewayOpts = gatewayCacheOptions();
+      const providerOptions = { ...gatewayCacheOptions(), ...reasoningOpts };
       return {
         model: gw(model),
         messages: outMessages,
@@ -534,7 +569,7 @@ export function registerOpenAIRoutes(app) {
         ...(temperature !== undefined && { temperature }),
         ...(topP !== undefined && { topP }),
         ...(stop && { stopSequences: Array.isArray(stop) ? stop : [stop] }),
-        ...(gatewayOpts && { providerOptions: gatewayOpts }),
+        ...(Object.keys(providerOptions).length > 0 && { providerOptions }),
         abortSignal: signal,
         // The SDK's default onError is console.error(error), which dumps the
         // whole nested error object (~40 lines) for a single 402. Our own
