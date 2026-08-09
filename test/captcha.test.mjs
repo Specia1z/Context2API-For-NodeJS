@@ -356,9 +356,9 @@ test("browser 模式不要求 CAPSOLVER_API_KEY", async () => {
 test("默认 mode 为 capsolver（未显式配置时）", async () => {
   const { config } = await import("../src/core/config.mjs");
   assert.equal(config.registrar.captcha.mode, "capsolver");
-  // Headless must default to false: measured, Cloudflare will not issue a
-  // token to headless Chrome for this site key.
-  assert.equal(config.registrar.captcha.headless, false);
+  // Headless defaults to true: it works once the UA is overridden (measured
+  // 6/6 at ~8.2s), and a server with no display has no other option.
+  assert.equal(config.registrar.captcha.headless, true);
 });
 
 test("findBrowser 能定位本机浏览器或明确返回 null", async () => {

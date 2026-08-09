@@ -35,6 +35,18 @@ const log = createLogger("pool.captcha.browser");
 /** Path on the target origin we hijack. Must not collide with a real route. */
 const SOLVER_PATH = "/__captcha_solver";
 
+/**
+ * UA used in headless mode.
+ *
+ * The only thing standing between headless and a working solve: the default
+ * headless UA says "HeadlessChrome/…", which Cloudflare refuses outright.
+ * Keep the major version roughly current — a UA claiming an ancient Chrome is
+ * its own kind of signal.
+ */
+const HEADLESS_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+  "(KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36";
+
 const CHROME_CANDIDATES = [
   "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
   "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
@@ -163,9 +175,6 @@ export async function solveWithBrowser({
       "或改用 CAPTCHA_MODE=capsolver",
     );
   }
-  if (headless) {
-    log.warn("无头模式下 Cloudflare 通常拒绝签发 token（实测失败），建议 headless=false");
-  }
   // Chrome's --proxy-server takes no credentials: it answers an authenticated
   // proxy with an interactive auth prompt nobody is there to fill in, and then
   // every request — including the Turnstile script — fails. Failing loudly
@@ -185,7 +194,12 @@ export async function solveWithBrowser({
   const profile = mkdtempSync(join(tmpdir(), "ctx-captcha-"));
 
   const args = [
-    ...(headless ? ["--headless=new"] : []),
+    // Headless works, but ONLY with the UA override below. Ablation over 3
+    // trials each: bare --headless=new 0/3, +AutomationControlled 0/3,
+    // +user-agent 3/3. Headless Chrome advertises "HeadlessChrome/151.0.0.0",
+    // and Cloudflare declines to issue a token to it; nothing else about
+    // headless bothers it.
+    ...(headless ? ["--headless=new", "--disable-gpu", `--user-agent=${HEADLESS_UA}`] : []),
     `--remote-debugging-port=${debugPort}`,
     `--user-data-dir=${profile}`,
     "--no-first-run",
@@ -280,7 +294,7 @@ export async function solveWithBrowser({
           : "";
         throw new Error(
           `浏览器求解超时（${Math.round(timeoutMs / 1000)}s）${hint}` +
-          (headless ? "；无头模式常被 Cloudflare 拒绝，试试 headless=false" : "") +
+          (headless ? "；无头模式成功率略低于有头，可改用 headless=false 对比" : "") +
           (diag ? ` | 页面状态: ${diag}` : ""),
         );
       }

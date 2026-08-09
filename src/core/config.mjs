@@ -226,10 +226,10 @@ function build() {
         // runtime-config at solve time so an upstream rotation self-heals.
         siteKey: str("TURNSTILE_SITE_KEY", "0x4AAAAAAEK81_bky6MwoH4U"),
         timeoutMs: int("CAPSOLVER_TIMEOUT_MS", 120_000, { min: 10_000, max: 300_000 }),
-        // Headless is measured NOT to work for this site key (Cloudflare
-        // declines to issue a token); headed solves in ~9s. Default matches
-        // what actually works rather than what is cheapest.
-        headless: bool("CAPTCHA_BROWSER_HEADLESS", false),
+        // Headless works once the UA is overridden (see captcha-browser.mjs):
+        // measured 6/6 at ~8.2s vs headed 3/3 at ~11.5s. Default to headless so
+        // a server with no display works out of the box.
+        headless: bool("CAPTCHA_BROWSER_HEADLESS", true),
         browserPath: str("CAPTCHA_BROWSER_PATH"),
       },
     },
