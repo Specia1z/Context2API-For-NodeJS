@@ -214,6 +214,22 @@ function build() {
       // Optional anti-bot fallback. Measured 2026-08: upstream never demands
       // it, so this stays off the happy path entirely.
       powEnabled: bool("POW_ENABLED", true),
+      // Cloudflare Turnstile. Upstream started gating sign-up/sign-in with it
+      // (2026-08); without a key those steps fail with a message saying so.
+      captcha: {
+        // capsolver = 打码服务；browser = 本机浏览器加载真实验证框；off = 不求解
+        mode: str("CAPTCHA_MODE", "capsolver", { choices: ["capsolver", "browser", "off"] }),
+        apiKey: str("CAPSOLVER_API_KEY"),
+        // Fallback only — the live site key is read from the deployment's
+        // runtime-config at solve time so an upstream rotation self-heals.
+        siteKey: str("TURNSTILE_SITE_KEY", "0x4AAAAAAEK81_bky6MwoH4U"),
+        timeoutMs: int("CAPSOLVER_TIMEOUT_MS", 120_000, { min: 10_000, max: 300_000 }),
+        // Headless is measured NOT to work for this site key (Cloudflare
+        // declines to issue a token); headed solves in ~9s. Default matches
+        // what actually works rather than what is cheapest.
+        headless: bool("CAPTCHA_BROWSER_HEADLESS", false),
+        browserPath: str("CAPTCHA_BROWSER_PATH"),
+      },
     },
 
     proxy: {

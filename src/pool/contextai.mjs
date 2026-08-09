@@ -23,6 +23,7 @@ import { fetch as undiciFetch } from "undici";
 import { retry } from "../core/concurrency.mjs";
 import { createLogger } from "../core/logger.mjs";
 import * as pow from "./pow.mjs";
+import { solve as solveCaptcha, fetchSiteKey, CaptchaError } from "./captcha.mjs";
 
 const log = createLogger("pool.contextai");
 
@@ -71,6 +72,11 @@ export class ApiError extends Error {
  */
 export function isAccountDead(err) {
   if (!(err instanceof ApiError)) return false;
+  // A captcha rejection says nothing about the account — measured 2026-08-09,
+  // upstream answers a bad token with 403 VERIFICATION_FAILED. Letting the
+  // generic 403 rule below claim it would disable healthy accounts whenever
+  // the solver has a bad run.
+  if (/VERIFICATION_FAILED|MISSING_RESPONSE|Captcha/i.test(String(err.body || ""))) return false;
   if ([400, 401, 403].includes(err.status)) {
     const b = String(err.body || "");
     return /INVALID_USERNAME_OR_PASSWORD|EMAIL_NOT_VERIFIED|USER_NOT_FOUND/i.test(b) ||
@@ -100,6 +106,17 @@ export class ContextClient {
     // tests override it so a retry path doesn't cost 10s of wall clock.
     backoffBaseMs = 5000,
     backoffMaxMs = 80_000,
+    // Turnstile solving. Absent → captcha-gated steps fail with a message
+    // naming the missing setting instead of a bare upstream 400.
+    captcha = null,
+    // Browser-mode solving needs the proxy as a URL (Chrome takes
+    // --proxy-server), not as an undici dispatcher.
+    proxyUrl = "",
+    // Called before every attempt of a gated step (currently sign-in),
+    // retries included. Lives here rather than at the call site because the
+    // retry loop is inside this class — spacing only the first attempt let a
+    // 429 burst re-trip the limiter indefinitely.
+    beforeAttempt = null,
   } = {}) {
     this.base = baseUrl.replace(/\/+$/, "");
     this.headers = baseHeaders(this.base);
@@ -110,6 +127,49 @@ export class ContextClient {
     this.backoffBaseMs = backoffBaseMs;
     this.backoffMaxMs = backoffMaxMs;
     this.signal = signal;
+    this.captcha = captcha;
+    this.proxyUrl = proxyUrl;
+    this.beforeAttempt = beforeAttempt;
+  }
+
+  /**
+   * Obtain a Turnstile token for `x-captcha-response`.
+   *
+   * Tokens are single-use and short-lived upstream, so nothing is cached here —
+   * reusing one across sign-up and sign-in gets both rejected.
+   */
+  async #solveCaptcha(step) {
+    const cfg = this.captcha;
+    const mode = cfg?.mode ?? "capsolver";
+    if (mode === "off") {
+      throw new ApiError(step, 400,
+        "上游要求 Cloudflare 人机验证，但求解已关闭 (CAPTCHA_MODE=off)");
+    }
+    if (mode === "capsolver" && !cfg?.apiKey) {
+      throw new ApiError(step, 400,
+        "上游要求 Cloudflare 人机验证，但未配置 CAPSOLVER_API_KEY");
+    }
+    // Prefer the site key the deployment actually advertises; fall back to the
+    // configured one so a runtime-config fetch failure isn't fatal.
+    const siteKey = (await fetchSiteKey(this.base, { dispatcher: this.dispatcher }))
+      ?? cfg.siteKey;
+    log.debug("求解 Turnstile 挑战", { step, mode });
+    try {
+      return await solveCaptcha({
+        mode,
+        apiKey: cfg.apiKey,
+        websiteURL: `${this.base}/sign-up`,
+        websiteKey: siteKey,
+        timeoutMs: cfg.timeoutMs,
+        headless: cfg.headless,
+        browserPath: cfg.browserPath,
+        proxy: this.proxyUrl,
+        signal: this.signal,
+      });
+    } catch (e) {
+      if (e instanceof CaptchaError) throw new ApiError(step, 400, `人机验证失败: ${e.message}`);
+      throw e;
+    }
   }
 
   /** Cookie header captured after sign-in — lets credit refresh skip re-auth. */
@@ -140,12 +200,23 @@ export class ContextClient {
    * failure modes, and conflating their budgets makes one exhaust the other.
    */
   async #post(step, path, body) {
-    let powAttempts = 0;
-    const maxPow = this.powEnabled ? 3 : 0;
+    let powAttempts = 0;    const maxPow = this.powEnabled ? 3 : 0;
+    let captchaAttempts = 0;
+    // Two solves per request: one for the initial challenge, one spare for a
+    // token that expired while we were backing off a rate limit.
+    const maxCaptcha = 2;
+    // MUST live outside the retry callback. `headers` is rebuilt on every
+    // rate-limit retry, so a token held only in there is silently dropped the
+    // moment a 429 lands between solving and succeeding — we would pay for a
+    // solve, discard it, and then fail with MISSING_RESPONSE.
+    let captchaToken = "";
 
     return retry(async () => {
+      // Applies to retries too — that is the whole point of the hook.
+      if (this.beforeAttempt) await this.beforeAttempt(step);
       const headers = { ...this.headers, ...pow.makeHeaders() };
       if (this.cookies) headers.Cookie = this.cookies;
+      if (captchaToken) headers["x-captcha-response"] = captchaToken;
 
       for (;;) {
         const res = await undiciFetch(this.base + path, {
@@ -173,6 +244,23 @@ export class ContextClient {
 
         this.#captureCookies(res);
         const text = await res.text();
+
+        // Turnstile. Upstream distinguishes two cases (measured 2026-08-09):
+        //   400 MISSING_RESPONSE    → no token sent (also for an empty string)
+        //   403 VERIFICATION_FAILED → token sent, Cloudflare siteverify rejected it
+        // The 403 proves upstream really validates against Cloudflare, so a
+        // fabricated token is useless. Both warrant one fresh solve: the 403
+        // case also covers a token that expired in transit or was replayed.
+        const captchaMiss = res.status === 400 && /MISSING_RESPONSE|Missing CAPTCHA/i.test(text);
+        const captchaBad = res.status === 403 && /VERIFICATION_FAILED|Captcha/i.test(text);
+        if (captchaMiss || captchaBad) {
+          if (++captchaAttempts > maxCaptcha) {
+            throw new ApiError(step, res.status, `人机验证未通过: ${text.slice(0, 160)}`);
+          }
+          headers["x-captcha-response"] = captchaToken = await this.#solveCaptcha(step);
+          continue; // inline retry; a captcha is not a rate limit
+        }
+
         if (!res.ok) throw new ApiError(step, res.status, text);
         try {
           return text ? JSON.parse(text) : {};

@@ -102,6 +102,10 @@ export async function registerOne(deps, { onStep = () => {}, signal } = {}) {
   const client = new ContextClient({
     dispatcher,
     powEnabled: config.powEnabled,
+    captcha: config.captcha,
+    // Browser-mode solving needs the proxy as a URL for --proxy-server; the
+    // dispatcher above is undici-only and Chrome can't use it.
+    proxyUrl: proxy?.url ?? "",
     signal,
     // Injectable so the whole pipeline can run against a mock upstream. Without
     // this the only way to exercise registration is to spend real credits.
