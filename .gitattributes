@@ -1,0 +1,50 @@
+# Line endings.
+#
+# Without this, a repo cloned on Linux inherits whatever core.autocrlf did on the
+# machine that committed. A shell script checked out with CRLF fails immediately
+# and confusingly:
+#
+#   ./deploy.sh
+#   /usr/bin/env: 'bash\r': No such file or directory
+#
+# because the kernel treats the trailing \r as part of the interpreter name. The
+# same applies to Dockerfiles (RUN lines break) and .env files (values gain a
+# stray \r that ends up inside secrets).
+
+# Default: normalise text in the repo, let Git pick the working-copy ending.
+* text=auto
+
+# Must be LF wherever they run — these are read by Linux tooling.
+*.sh            text eol=lf
+*.bash          text eol=lf
+Dockerfile      text eol=lf
+Dockerfile.*    text eol=lf
+*.dockerfile    text eol=lf
+docker-compose*.yml text eol=lf
+*.yml           text eol=lf
+*.yaml          text eol=lf
+.env.example    text eol=lf
+.dockerignore   text eol=lf
+.gitattributes  text eol=lf
+
+# Python and JS run fine either way, but LF keeps diffs clean across platforms.
+*.py            text eol=lf
+*.mjs           text eol=lf
+*.js            text eol=lf
+*.ts            text eol=lf
+*.tsx           text eol=lf
+*.json          text eol=lf
+*.md            text eol=lf
+
+# Windows-only helpers stay CRLF.
+*.bat           text eol=crlf
+*.cmd           text eol=crlf
+*.ps1           text eol=crlf
+
+# Binary: never touch.
+*.png           binary
+*.jpg           binary
+*.ico           binary
+*.woff          binary
+*.woff2         binary
+*.db            binary
