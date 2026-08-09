@@ -424,10 +424,25 @@ export function streamJob(
   const token = getToken();
   const url = `/api/register/stream${token ? `?token=${encodeURIComponent(token)}` : ""}`;
   const es = new EventSource(url);
+  // Drop events already seen.
+  //
+  // The endpoint replays its whole backlog on connect, so any reconnect
+  // re-delivers earlier lines — and a reconnect does happen in practice:
+  // starting a job attaches once, then the `job.running` effect tears that
+  // down and attaches again, so the first few lines arrived twice. Every event
+  // carries a monotonic `seq` as its SSE id, which makes dedup exact rather
+  // than relying on the attach sequence being perfect.
+  let lastSeq = -1;
   for (const kind of ["start", "log", "progress", "done"]) {
     es.addEventListener(kind, (ev) => {
+      const msg = ev as MessageEvent;
+      const seq = Number(msg.lastEventId);
+      if (Number.isFinite(seq)) {
+        if (seq <= lastSeq) return;
+        lastSeq = seq;
+      }
       let data: any = null;
-      try { data = JSON.parse((ev as MessageEvent).data); } catch { /* keep null */ }
+      try { data = JSON.parse(msg.data); } catch { /* keep null */ }
       onEvent({ event: kind, data });
       if (kind === "done") { es.close(); onDone(); }
     });

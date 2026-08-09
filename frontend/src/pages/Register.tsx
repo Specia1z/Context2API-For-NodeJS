@@ -91,12 +91,14 @@ export default function Register({ notify }: { notify: (k: "ok" | "err", t: stri
   const state = live ?? job;
   const running = state?.running ?? false;
 
-  const append = (text: string, tone?: Tone) =>
+  const append = (text: string, tone?: Tone, at?: number) =>
     // Bounded: a long target-mode job emits thousands of lines and an unbounded
     // list would grow the DOM until the tab stalls.
     setLogs((l) => [
       ...l.slice(-400),
-      { id: seq.current++, text, tone: tone ?? classify(text), at: Date.now() },
+      // `at` comes from the server when available. Falling back to Date.now()
+      // for replayed events stamped every line with the reconnect instant.
+      { id: seq.current++, text, tone: tone ?? classify(text), at: at ?? Date.now() },
     ]);
 
   const errorCount = useMemo(() => logs.filter((l) => l.tone === "err").length, [logs]);
@@ -124,14 +126,15 @@ export default function Register({ notify }: { notify: (k: "ok" | "err", t: stri
     unsubRef.current?.();
     unsubRef.current = streamJob(
       ({ event, data }) => {
-        if (event === "log") append(data?.line ?? "");
-        else if (event === "start") append(`任务开始 (${data?.mode})`, "ok");
+        const at = data?.__ts;
+        if (event === "log") append(data?.line ?? "", undefined, at);
+        else if (event === "start") append(`任务开始 (${data?.mode})`, "ok", at);
         else if (event === "progress") {
-          if (data?.status === "success") append(`${data.label} ${data.email ?? ""}`, "ok");
-          else if (data?.status === "failed") append(`${data.label} ${data.error ?? ""}`, "err");
+          if (data?.status === "success") append(`${data.label} ${data.email ?? ""}`, "ok", at);
+          else if (data?.status === "failed") append(`${data.label} ${data.error ?? ""}`, "err", at);
           setLive((s) => (s ? { ...s, done: (s.done ?? 0) + (data?.status === "running" ? 0 : 1) } : s));
         } else if (event === "done") {
-          append("任务结束", "ok");
+          append("任务结束", "ok", at);
           setLive(null);
           refresh();
         }
@@ -142,11 +145,21 @@ export default function Register({ notify }: { notify: (k: "ok" | "err", t: stri
 
   // Re-attach after a reload while a job is still running: the SSE endpoint
   // replays its backlog, so the log view repopulates instead of looking dead.
+  //
+  // The cleanup deliberately does NOT detach on every `job.running` change.
+  // It used to, and that was the source of duplicated log lines: starting a job
+  // attached once, then this effect fired, tore the stream down, and attached a
+  // second one — which replayed the backlog and re-appended the lines already
+  // on screen. Detach only on unmount.
   useEffect(() => {
     if (job?.running && !unsubRef.current) attach();
-    return () => { unsubRef.current?.(); unsubRef.current = null; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [job?.running]);
+
+  useEffect(() => () => {
+    unsubRef.current?.();
+    unsubRef.current = null;
+  }, []);
 
   const start = () =>
     run(async () => {

@@ -291,8 +291,14 @@ export function createPoolRouter(ctx) {
       Connection: "keep-alive",
       "X-Accel-Buffering": "no",
     });
+    // `ts` travels inside the payload: the event was produced when the pool
+    // published it, not when the browser received it. Without this a backlog
+    // replay stamps every line with the reconnect instant — 77 lines all
+    // reading 00:47:17, which destroys any sense of how long a step took.
     const send = (e) =>
-      res.write(`event: ${e.event}\nid: ${e.seq}\ndata: ${JSON.stringify(e.data)}\n\n`);
+      res.write(
+        `event: ${e.event}\nid: ${e.seq}\ndata: ${JSON.stringify({ ...e.data, __ts: e.ts })}\n\n`,
+      );
 
     for (const e of jobs.backlog()) send(e);
     if (!jobs.running) return res.end();

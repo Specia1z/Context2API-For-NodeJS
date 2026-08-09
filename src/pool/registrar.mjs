@@ -56,38 +56,73 @@ const STEP_LABEL = {
   mailbox: "📮 申请邮箱",
   egress: "🌐 分配出口",
   fingerprint: "🔍 生成设备指纹",
-  "fingerprint-ok": "🔍 指纹",
-  "sign-up": "📝 注册账号",
+  "fingerprint-ok": "🔍 指纹就绪",
+  "sign-up": "📝 提交注册",
+  "sign-up-ok": "📝 账号已创建",
   captcha: "🛡 人机验证",
   "captcha-ok": "🛡 验证通过",
   otp: "📬 等待验证码",
+  "otp-ok": "📬 收到验证码",
   verify: "✉ 验证邮箱",
   "sign-in": "🔑 登录",
+  "sign-in-ok": "🔑 会话建立",
   bootstrap: "🏗 初始化工作区",
+  "bootstrap-ok": "🏗 工作区就绪",
   "create-key": "🗝 创建 API Key",
+  "create-key-ok": "🗝 Key 已签发",
   credits: "💰 查询积分",
-  done: "🎉 完成",
+  done: "🎉 注册完成",
 };
 
-/** Render the interesting part of a step's detail payload, if any. */
+/**
+ * Render the interesting part of a step's detail payload.
+ *
+ * A bare step name says only "we got here". What an operator needs is the value
+ * that lets them act: which mailbox is being polled, which egress is in use,
+ * which key was issued, how long the captcha actually took.
+ */
 function stepDetail(step, detail) {
   if (!detail) return "";
-  if (step === "egress") return detail.via ? `(${detail.via})` : "";
-  if (step === "mailbox") return detail.address ? `${detail.address}` : "";
-  if (step === "done") {
-    const bits = [];
-    if (detail.email) bits.push(detail.email);
-    if (detail.credits !== undefined) bits.push(`${detail.credits} 积分`);
-    return bits.join(" · ");
+  switch (step) {
+    case "egress":
+      return detail.via ? `via ${detail.via}` : "";
+    case "mailbox":
+      return detail.address ?? "";
+    case "fingerprint-ok": {
+      const bits = [detail.visitorId];
+      if (detail.platform) bits.push(detail.platform);
+      if (detail.screen) bits.push(detail.screen);
+      if (detail.synthetic) bits.push("合成");
+      return bits.filter(Boolean).join(" · ");
+    }
+    case "captcha":
+      return detail.mode ? `${detail.mode}` : "";
+    case "captcha-ok":
+      return detail.ms ? `耗时 ${(detail.ms / 1000).toFixed(1)}s` : "";
+    case "sign-up-ok":
+      return detail.userId ? `user ${detail.userId}` : "";
+    case "otp":
+      return detail.timeoutSec ? `最长等待 ${detail.timeoutSec}s` : "";
+    case "otp-ok":
+      return detail.code ? `code ${detail.code}` : "";
+    case "sign-in-ok":
+      return detail.hasToken ? "会话令牌已获取" : "无令牌（依赖 cookie）";
+    case "bootstrap-ok":
+      return detail.agentId ? `agent ${String(detail.agentId).slice(0, 12)}…` : "";
+    case "create-key-ok":
+      return detail.key ? `${String(detail.key).slice(0, 12)}…` : "";
+    case "credits":
+      return detail.orgId ? `org ${String(detail.orgId).slice(0, 12)}…` : "";
+    case "done": {
+      const bits = [];
+      if (detail.email) bits.push(detail.email);
+      if (detail.credits !== undefined) bits.push(`${detail.credits} 积分`);
+      if (detail.elapsedMs) bits.push(`${(detail.elapsedMs / 1000).toFixed(1)}s`);
+      return bits.join(" · ");
+    }
+    default:
+      return "";
   }
-  if (step === "captcha") return detail.mode ? `(${detail.mode})` : "";
-  if (step === "captcha-ok") return detail.ms ? `${(detail.ms / 1000).toFixed(1)}s` : "";
-  if (step === "fingerprint-ok") {
-    if (!detail.visitorId) return "";
-    const p = detail.platform ? ` · ${detail.platform}` : "";
-    return `${detail.visitorId}${p}`;
-  }
-  return "";
 }
 
 /**
@@ -208,6 +243,7 @@ export async function registerOne(deps, { onStep = () => {}, onNote = () => {}, 
   // to the synthetic generator when no browser is available (capsolver-only
   // hosts), since a plausible synthetic device beats no X-Visitor-Id at all.
   step("fingerprint");
+  let realFp = true;
   const device = (await computeRealFingerprint({
     origin: config.baseUrl || undefined,
     headless: config.captcha?.headless ?? true,
@@ -217,11 +253,16 @@ export async function registerOne(deps, { onStep = () => {}, onNote = () => {}, 
     // operator should know the real one could not be produced.
     onStepLog(`⚠ 真实指纹生成失败，回退合成设备: ${err.message}`);
     log.debug("真实指纹生成失败", { err: err.message });
+    realFp = false;
     return null;
-  })) ?? makeDevice();
+  })) ?? (realFp = false, makeDevice());
   step("fingerprint-ok", {
     visitorId: device.visitorId,
     platform: device.components?.platform,
+    screen: Array.isArray(device.components?.screenResolution)
+      ? device.components.screenResolution.join("×")
+      : undefined,
+    synthetic: !realFp,
   });
 
   const client = new ContextClient({
@@ -242,36 +283,45 @@ export async function registerOne(deps, { onStep = () => {}, onNote = () => {}, 
     ...(config.backoffBaseMs ? { backoffBaseMs: config.backoffBaseMs, backoffMaxMs: config.backoffMaxMs } : {}),
   });
 
+  const startedAt = Date.now();
   try {
     step("sign-up");
     const user = await client.signUp(mailbox.address, password, name);
+    step("sign-up-ok", { userId: user?.id ? String(user.id).slice(0, 12) : "" });
 
     if (!config.skipOtp) {
-      step("otp");
+      step("otp", { timeoutSec: config.otpTimeoutSec });
       const otp = await mail.waitForOtp(mailbox, {
         timeoutMs: config.otpTimeoutSec * 1000,
         signal,
       });
+      step("otp-ok", { code: otp });
       step("verify");
       await client.verifyEmail(mailbox.address, otp);
     }
 
     step("sign-in");
     const session = await client.signIn(mailbox.address, password);
+    step("sign-in-ok", { hasToken: Boolean(session?.token) });
 
     step("bootstrap");
     const bs = await client.bootstrap();
+    step("bootstrap-ok", { agentId: bs.agentId });
 
     step("create-key");
     const created = await client.createApiKey(bs.agentId, config.keyName);
+    step("create-key-ok", { key: created.key });
 
     // 4. Credits are informational — a failure here must not discard a
     //    perfectly good key that we just paid a mailbox to obtain.
-    step("credits");
+    step("credits", { orgId: bs.orgId });
     let credits = CREDITS_PER_ACCOUNT;
     try {
       credits = await client.checkCredits(bs.orgId);
     } catch (err) {
+      // Visible, not just in the debug log: the credits shown for this account
+      // are then an assumed default rather than a measured balance.
+      onStepLog(`⚠ 积分查询失败，暂记为 ${CREDITS_PER_ACCOUNT}: ${err.message}`);
       log.warn("积分查询失败（不影响注册）", { email: mailbox.address, err: err.message });
     }
 
@@ -292,7 +342,7 @@ export async function registerOne(deps, { onStep = () => {}, onNote = () => {}, 
     });
     store.updateAccount(account);
     proxies.report(proxy, true);
-    step("done", { email: mailbox.address, credits });
+    step("done", { email: mailbox.address, credits, elapsedMs: Date.now() - startedAt });
     return account;
   } catch (err) {
     // Blame the egress only for transport-level trouble. A 400 from a malformed
