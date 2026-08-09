@@ -193,13 +193,38 @@ if (ENABLE_UPSTREAM_SENTINEL) {
   maybeRunStartupQuotaCheck(keyBackend() ? "waiting for pool keys" : "static keys");
 }
 
+/**
+ * Render a host for display in a URL.
+ *
+ * Two problems with printing HOST verbatim:
+ *   · An IPv6 literal must be bracketed in a URL, so "::" produced the
+ *     unusable "http://:::8000".
+ *   · Wildcard binds ("0.0.0.0" / "::") are not addresses you can open. Showing
+ *     localhost is what the operator can actually click, with the real bind
+ *     reported separately.
+ */
+function displayHost(host) {
+  if (host === "0.0.0.0" || host === "::" || !host) return "localhost";
+  return host.includes(":") ? `[${host}]` : host;
+}
+
 app.listen(PORT, HOST, () => {
+  const shown = `${displayHost(HOST)}:${PORT}`;
+  const wildcard = HOST === "0.0.0.0" || HOST === "::" || !HOST;
+  // 0.0.0.0 accepts IPv4 ONLY. A client reaching the box over IPv6 gets a
+  // connection refused with no hint why, so the bind family is stated outright.
+  const family =
+    HOST === "0.0.0.0" ? "仅 IPv4"
+      : HOST === "::" || !HOST ? "IPv4 + IPv6 双栈"
+        : HOST.includes(":") ? "仅 IPv6" : "仅 IPv4";
+
   console.log("=".repeat(60));
   console.log("  Context API Relay (Node.js + AI SDK v7)");
   console.log("=".repeat(60));
-  console.log(`  Listening:           http://${HOST}:${PORT}`);
-  console.log(`  Health:              http://${HOST}:${PORT}/health`);
-  console.log(`  Admin:               http://${HOST}:${PORT}/admin`);
+  console.log(`  Listening:           http://${shown}`);
+  console.log(`  Bind:                ${HOST || "::"}  (${family}${wildcard ? " · 所有网卡" : ""})`);
+  console.log(`  Health:              http://${shown}/health`);
+  console.log(`  Admin:               http://${shown}/admin`);
   console.log(`  Gateway:             ${CONTEXT_GATEWAY_URL}`);
   console.log(`  Auth:                ${RELAY_API_KEY ? "ENABLED" : "DISABLED"}`);
   console.log(`  API Keys:            ${getGatewayCount()} loaded (round-robin)`);
