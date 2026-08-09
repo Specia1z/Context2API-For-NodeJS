@@ -61,6 +61,10 @@ function baseHeaders(base, device) {
   return {
     "Content-Type": "application/json",
     Accept: "*/*",
+    // undici defaults to "gzip, deflate" — no br, no zstd. Every current
+    // Chrome offers all four, so the short list is a usable tell. Set it
+    // explicitly to match.
+    "Accept-Encoding": "gzip, deflate, br, zstd",
     "Accept-Language": "en-US,en;q=0.9",
     Origin: base,
     Referer: `${base}/sign-up`,

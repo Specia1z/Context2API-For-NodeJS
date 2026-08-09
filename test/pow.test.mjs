@@ -112,11 +112,44 @@ describe("pow", () => {
     assert.deepEqual(decoded, sol);
   });
 
-  test("makeHeaders produces fresh ids per call", () => {
-    const a = makeHeaders();
-    const b = makeHeaders();
-    assert.match(a["x-visitor-id"], /^[0-9a-f]{20}$/);
-    assert.match(a["x-request-id"], /^[0-9a-f-]{36}$/);
-    assert.notEqual(a["x-request-id"], b["x-request-id"], "request id must not repeat");
+  test("makeHeaders 不再自造身份头，避免与设备指纹冲突", () => {
+    // It used to mint its own x-visitor-id / x-request-id. Those collided with
+    // the device fingerprint set in contextai.mjs — HTTP permits repeated
+    // headers, so both were merged and the wire carried
+    // `x-visitor-id: 51270871…, 72c9c4d0…`. A comma-joined pair of
+    // fingerprints is something no browser sends, which made the request more
+    // conspicuous than either value alone. The device is now the sole source.
+    const h = makeHeaders();
+    assert.equal(h["x-visitor-id"], undefined, "不得自造 visitor id");
+    assert.equal(h["x-request-id"], undefined, "不得自造 request id");
+    assert.deepEqual(Object.keys(h), [], "PoW 不应附加任何身份头");
+  });
+
+  test("请求中 x-visitor-id 只出现一次且等于设备指纹", async () => {
+    const http = await import("node:http");
+    const { ContextClient } = await import("../src/pool/contextai.mjs");
+    const seen = [];
+    const srv = http.createServer((q, s) => {
+      seen.push(q.headers);
+      s.writeHead(200, { "Content-Type": "application/json" });
+      s.end("{}");
+    });
+    await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+    try {
+      const c = new ContextClient({
+        baseUrl: `http://127.0.0.1:${srv.address().port}`, powEnabled: false,
+      });
+      await c.signUp("a@b.com", "pw", "n").catch(() => {});
+      const vid = seen[0]["x-visitor-id"];
+      assert.ok(!String(vid).includes(","), `出现重复的 visitor id: ${vid}`);
+      assert.equal(vid, c.device.visitorId);
+      // Only sent after a successful sentinel identify, which this deployment
+      // never performs — measured against a real browser.
+      assert.equal(seen[0]["x-request-id"], undefined);
+      // undici defaults to "gzip, deflate"; Chrome always offers br and zstd.
+      assert.equal(seen[0]["accept-encoding"], "gzip, deflate, br, zstd");
+    } finally {
+      srv.close();
+    }
   });
 });

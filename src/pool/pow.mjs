@@ -23,7 +23,6 @@
  */
 import { Worker } from "node:worker_threads";
 import { fileURLToPath } from "node:url";
-import { randomUUID, randomBytes } from "node:crypto";
 import os from "node:os";
 
 const WORKER_PATH = fileURLToPath(new URL("./pow-worker.mjs", import.meta.url));
@@ -38,12 +37,23 @@ const DEFAULT_MAX_ATTEMPTS = 10_000_000;
  */
 const MAX_WORKERS = Math.max(1, Math.min(4, os.availableParallelism?.() ?? os.cpus().length) - 1);
 
-/** Browser-ish headers the signup endpoints expect. */
+/**
+ * PoW-specific headers.
+ *
+ * Deliberately EMPTY of identity headers. This used to mint its own
+ * `x-visitor-id` / `x-request-id`, which collided with the real device
+ * fingerprint set in contextai.mjs: HTTP allows repeated headers, so undici
+ * merged both into `x-visitor-id: 51270871…, 72c9c4d0…`. A comma-joined pair
+ * of fingerprints is something no browser ever sends — far more conspicuous
+ * than either value alone.
+ *
+ * The device fingerprint is now the single source of those headers (see
+ * device.mjs / baseHeaders). `x-request-id` is dropped entirely: a real browser
+ * only sends it after a successful sentinel identify, which measurement shows
+ * this deployment never performs.
+ */
 export function makeHeaders() {
-  return {
-    "x-visitor-id": randomBytes(10).toString("hex"),
-    "x-request-id": randomUUID(),
-  };
+  return {};
 }
 
 /**
