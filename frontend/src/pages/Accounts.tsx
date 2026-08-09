@@ -1,11 +1,14 @@
-import { useMemo, useState } from "react";
+import { Fragment, useMemo, useState } from "react";
 import { api, type Account } from "@/lib/api";
 import { usePoll, useAction } from "@/lib/hooks";
 import {
   Card, CardBody, CardHeader, CardTitle, StatusBadge, Button, Input, Empty, Spinner, statusTone, Modal,
 } from "@/components/shared";
 import { fmtNum, relTime, cn } from "@/lib/utils";
-import { RefreshCw, Trash2, Search, RotateCcw, Copy, Check, Download, X } from "lucide-react";
+import {
+  RefreshCw, Trash2, Search, RotateCcw, Copy, Check, Download, X,
+  ChevronRight, Apple, Monitor, HelpCircle,
+} from "lucide-react";
 
 const PAGE_SIZE = 25;
 
@@ -59,12 +62,91 @@ function Th({ className, children }: { className?: string; children?: React.Reac
   );
 }
 
+/** Windows / macOS glyph. Two profiles today; anything else falls back. */
+function PlatformMark({ platform }: { platform?: string }) {
+  if (platform === "MacIntel") return <Apple className="size-3 shrink-0" aria-label="macOS" />;
+  if (platform === "Win32") return <Monitor className="size-3 shrink-0" aria-label="Windows" />;
+  return <HelpCircle className="size-3 shrink-0 opacity-50" aria-label="未知平台" />;
+}
+
+/**
+ * Device fingerprint cell.
+ *
+ * The visitor id is the value the upstream actually receives, so it is what
+ * matters at a glance: identical ids across rows would mean the batch is
+ * trivially linkable. Platform and GPU sit beside it because those are the
+ * traits that reveal an inconsistent (hence suspicious) device.
+ */
+function DeviceCell({ device }: { device?: Account["device"] }) {
+  if (!device) {
+    return (
+      <span className="text-[11px] text-muted-foreground/60" title="该账号注册于指纹功能上线之前">
+        —
+      </span>
+    );
+  }
+  return (
+    <div className="min-w-0">
+      <div className="flex items-center gap-1.5">
+        <PlatformMark platform={device.platform} />
+        <span className="font-mono text-[11px] text-foreground">{device.visitorId}</span>
+      </div>
+      <div className="mt-0.5 truncate text-[10px] text-muted-foreground" title={device.gpu}>
+        {[device.screen, device.gpu].filter(Boolean).join(" · ") || "—"}
+      </div>
+    </div>
+  );
+}
+
+/** Expanded detail strip — everything that does not earn a column. */
+function DetailRow({ acct }: { acct: Account }) {
+  const d = acct.device;
+  const items: Array<[string, React.ReactNode]> = [
+    ["Key", acct.ctx_key
+      ? <span className="break-all font-mono text-[11px]">{acct.ctx_key}</span>
+      : "—"],
+    ["组织 ID", acct.org_id || "—"],
+    ["会话", acct.has_cookies ? "已保存" : "无"],
+  ];
+  if (d) {
+    items.push(
+      ["Visitor ID", <span className="font-mono text-[11px]">{d.visitorId}</span>],
+      ["平台", d.platform || "—"],
+      ["分辨率", d.screen || "—"],
+      ["GPU", d.gpu || "—"],
+      ["时区", d.timezone || "—"],
+      ["CPU / 内存", `${d.cores ?? "?"} 核 / ${d.memory ?? "?"} GB`],
+    );
+  }
+  return (
+    <tr className="border-b bg-muted/20 last:border-0">
+      <td colSpan={8} className="px-4 py-3">
+        {acct.error && (
+          <div className="mb-2.5 rounded-md bg-destructive/10 px-2.5 py-2 text-[11px] leading-relaxed text-destructive">
+            {acct.error}
+          </div>
+        )}
+        <dl className="grid grid-cols-2 gap-x-6 gap-y-1.5 sm:grid-cols-3 lg:grid-cols-4">
+          {items.map(([k, v]) => (
+            <div key={k} className="min-w-0">
+              <dt className="text-[10px] uppercase tracking-wider text-muted-foreground">{k}</dt>
+              <dd className="truncate text-[12px]">{v}</dd>
+            </div>
+          ))}
+        </dl>
+      </td>
+    </tr>
+  );
+}
+
 export default function Accounts({ notify }: { notify: (k: "ok" | "err", t: string) => void }) {
   const [status, setStatus] = useState<string>("all");
   const [query, setQuery] = useState("");
   const [page, setPage] = useState(0);
   const [confirm, setConfirm] = useState<null | { kind: "one"; acct: Account } | { kind: "bulk"; status: string }>(null);
   const [copied, setCopied] = useState(false);
+  /** Which rows are expanded. Per-id so pagination does not reset them. */
+  const [open, setOpen] = useState<Record<number, boolean>>({});
 
   const { data, refresh, loading } = usePoll(
     () => api.accounts(status === "all" ? undefined : status),
@@ -77,8 +159,12 @@ export default function Accounts({ notify }: { notify: (k: "ok" | "err", t: stri
     const list = data?.accounts ?? [];
     const q = query.trim().toLowerCase();
     if (!q) return list;
+    // Visitor id included: chasing a duplicate fingerprint is a real task,
+    // and without this the only way to spot one is to eyeball every row.
     return list.filter(
-      (a) => a.email.toLowerCase().includes(q) || a.ctx_key.toLowerCase().includes(q),
+      (a) => a.email.toLowerCase().includes(q)
+        || a.ctx_key.toLowerCase().includes(q)
+        || (a.device?.visitorId ?? '').toLowerCase().includes(q),
     );
   }, [data, query]);
 
@@ -215,68 +301,88 @@ export default function Accounts({ notify }: { notify: (k: "ok" | "err", t: stri
               <table className="w-full">
                 <thead className="border-b bg-muted/30">
                   <tr>
+                    <Th className="w-0" />
                     <Th>邮箱</Th>
                     <Th>状态</Th>
                     <Th className="text-right">积分</Th>
+                    <Th>设备指纹</Th>
                     <Th>Key</Th>
                     <Th>最近使用</Th>
-                    <Th>创建</Th>
                     <Th className="w-0" />
                   </tr>
                 </thead>
                 <tbody>
                   {rows.map((a) => (
-                    <tr
-                      key={a.id}
-                      className="group border-b text-[13px] transition-colors last:border-0 hover:bg-muted/40"
-                    >
-                      <td className="max-w-[240px] truncate px-4 py-2.5 font-medium" title={a.email}>
-                        {a.email}
-                      </td>
-                      <td className="px-4 py-2.5">
-                        <StatusBadge tone={statusTone(a.status)}>{a.status}</StatusBadge>
-                        {a.error && (
-                          <div className="mt-1 max-w-[220px] truncate text-[11px] text-destructive" title={a.error}>
-                            {a.error}
+                    <Fragment key={a.id}>
+                      <tr
+                        className="group border-b text-[13px] transition-colors last:border-0 hover:bg-muted/40"
+                      >
+                        <td className="pl-3 pr-0">
+                          <button
+                            onClick={() => setOpen((s) => ({ ...s, [a.id]: !s[a.id] }))}
+                            aria-expanded={!!open[a.id]}
+                            aria-label={open[a.id] ? "收起详情" : "展开详情"}
+                            className="flex size-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
+                          >
+                            <ChevronRight className={cn(
+                              "size-3.5 transition-transform",
+                              open[a.id] && "rotate-90",
+                            )} />
+                          </button>
+                        </td>
+                        <td className="max-w-[220px] truncate px-4 py-2.5 font-medium" title={a.email}>
+                          {a.email}
+                        </td>
+                        <td className="px-4 py-2.5">
+                          <StatusBadge tone={statusTone(a.status)}>{a.status}</StatusBadge>
+                          {/*
+                            Only a hint here — the full message lives in the
+                            expanded row, where it has the width to be read.
+                            Truncating an upstream JSON body to 220px cut it off
+                            exactly where the useful part starts.
+                          */}
+                          {a.error && (
+                            <div className="mt-1 max-w-[200px] truncate text-[11px] text-destructive" title={a.error}>
+                              {a.error}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-4 py-2.5"><CreditCell credits={a.credits} /></td>
+                        <td className="max-w-[210px] px-4 py-2.5"><DeviceCell device={a.device} /></td>
+                        <td className="px-4 py-2.5 font-mono text-[11px] text-muted-foreground">
+                          {a.ctx_key ? `${a.ctx_key.slice(0, 10)}…${a.ctx_key.slice(-4)}` : "—"}
+                        </td>
+                        <td className="whitespace-nowrap px-4 py-2.5 text-[12px] text-muted-foreground">
+                          {relTime(a.last_used_at)}
+                        </td>
+                        <td className="px-3 py-2.5">
+                          {/*
+                            Row actions stay hidden until the row is hovered or
+                            something inside it takes focus. With 25 rows on
+                            screen, 50 always-visible icon buttons compete with
+                            the data itself; focus-within keeps them reachable by
+                            keyboard.
+                          */}
+                          <div className="flex justify-end gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
+                            <Button size="sm" variant="ghost" className="size-7 p-0" title="刷新此账号积分"
+                              onClick={() => run(async () => {
+                                const r = await api.refreshCredits(a.id);
+                                notify("ok", `${a.email}: ${r.credits} 积分（${r.outcome}）`);
+                                refresh();
+                              })}>
+                              <RefreshCw className="size-3.5" />
+                            </Button>
+                            <Button size="sm" variant="ghost"
+                              className="size-7 p-0 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                              title="删除"
+                              onClick={() => setConfirm({ kind: "one", acct: a })}>
+                              <Trash2 className="size-3.5" />
+                            </Button>
                           </div>
-                        )}
-                      </td>
-                      <td className="px-4 py-2.5"><CreditCell credits={a.credits} /></td>
-                      <td className="px-4 py-2.5 font-mono text-[11px] text-muted-foreground">
-                        {a.ctx_key ? `${a.ctx_key.slice(0, 10)}…${a.ctx_key.slice(-4)}` : "—"}
-                      </td>
-                      <td className="whitespace-nowrap px-4 py-2.5 text-[12px] text-muted-foreground">
-                        {relTime(a.last_used_at)}
-                      </td>
-                      <td className="whitespace-nowrap px-4 py-2.5 text-[12px] text-muted-foreground">
-                        {relTime(a.created_at)}
-                      </td>
-                      <td className="px-3 py-2.5">
-                        {/*
-                          Row actions stay hidden until the row is hovered or
-                          something inside it takes focus. With 25 rows on
-                          screen, 50 always-visible icon buttons compete with
-                          the data itself; focus-within keeps them reachable by
-                          keyboard.
-                        */}
-                        <div className="flex justify-end gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 group-focus-within:opacity-100">
-                          <Button size="sm" variant="ghost" className="size-7 p-0" title="刷新此账号积分"
-                            onClick={() => run(async () => {
-                              const r = await api.refreshCredits(a.id);
-                              notify("ok", `${a.email}: ${r.credits} 积分（${r.outcome}）`);
-                              refresh();
-                            })}>
-                            <RefreshCw className="size-3.5" />
-                          </Button>
-                          <Button size="sm" variant="ghost"
-                            className="size-7 p-0 text-destructive hover:bg-destructive/10 hover:text-destructive"
-                            title="删除"
-                            onClick={() => setConfirm({ kind: "one", acct: a })}>
-                            <Trash2 className="size-3.5" />
-                          </Button>
-                        </div>
-                      </td>
-                    </tr>
+                        </td>
+                      </tr>
+                      {open[a.id] && <DetailRow acct={a} />}
+                    </Fragment>
                   ))}
                 </tbody>
               </table>

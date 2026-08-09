@@ -200,11 +200,28 @@ export interface Stats {
   failed: number; disabled: number; exhausted: number; credits: number;
 }
 
+/**
+ * Compact device fingerprint, as summarised by the pool API.
+ *
+ * null for accounts registered before fingerprints were persisted — the UI
+ * distinguishes that from "device present" rather than showing empty fields.
+ */
+export interface AccountDevice {
+  visitorId: string;
+  platform: string;
+  screen: string;
+  gpu: string;
+  timezone: string;
+  cores: number | null;
+  memory: number | null;
+}
+
 export interface Account {
   id: number; email: string; name: string; ctx_key: string;
   credits: number; status: string; error: string;
   org_id: string; created_at: string; updated_at: string;
   last_used_at: string | null; has_cookies: boolean;
+  device: AccountDevice | null;
 }
 
 export interface KeyCredit { key: string; credits: number }

@@ -25,8 +25,38 @@ import { createLogger } from "../core/logger.mjs";
 
 const log = createLogger("pool.api");
 
-/** Length-safe constant-time string compare. */
-function safeEqual(a, b) {
+/**
+ * Compact view of a stored device fingerprint.
+ *
+ * Returns null for rows predating the column, so the UI can distinguish
+ * "registered before fingerprints existed" from "fingerprint present".
+ */
+function summariseDevice(json) {
+  if (!json) return null;
+  try {
+    const d = JSON.parse(json);
+    if (!d?.visitorId) return null;
+    const c = d.components ?? {};
+    const screen = Array.isArray(c.screenResolution)
+      ? c.screenResolution.join("×")
+      : c.screenResolution ?? "";
+    // GPU renderer only — the vendor prefix is redundant next to it.
+    const gpu = String(c.webgl ?? "").split("~")[1] ?? "";
+    return {
+      visitorId: d.visitorId,
+      platform: c.platform ?? "",
+      screen,
+      gpu,
+      timezone: c.timezone ?? "",
+      cores: c.hardwareConcurrency ?? null,
+      memory: c.deviceMemory ?? null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** Length-safe constant-time string compare. */function safeEqual(a, b) {
   const bufA = Buffer.from(String(a));
   const bufB = Buffer.from(String(b));
   if (bufA.length !== bufB.length) return false;
@@ -156,7 +186,15 @@ export function createPoolRouter(ctx) {
   router.get("/accounts", auth, (req, res) => {
     const accounts = store.listAccounts(req.query.status || null)
       // Never ship live session credentials to a browser.
-      .map(({ session_cookies, ...rest }) => ({ ...rest, has_cookies: Boolean(session_cookies) }));
+      .map(({ session_cookies, device, ...rest }) => ({
+        ...rest,
+        has_cookies: Boolean(session_cookies),
+        // Summarised, not raw: the stored blob holds the full component set
+        // (canvas/webgl/fonts digests), which is bulky and of no use to the UI.
+        // The visitor id plus the two traits worth eyeballing are enough to
+        // confirm each account looks like a distinct machine.
+        device: summariseDevice(device),
+      }));
     res.json({ accounts, count: accounts.length });
   });
 

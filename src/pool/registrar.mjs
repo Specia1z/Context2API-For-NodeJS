@@ -56,6 +56,7 @@ const STEP_LABEL = {
   mailbox: "📮 申请邮箱",
   egress: "🌐 分配出口",
   fingerprint: "🔍 生成设备指纹",
+  "fingerprint-ok": "🔍 指纹",
   "sign-up": "📝 注册账号",
   captcha: "🛡 人机验证",
   "captcha-ok": "🛡 验证通过",
@@ -81,7 +82,52 @@ function stepDetail(step, detail) {
   }
   if (step === "captcha") return detail.mode ? `(${detail.mode})` : "";
   if (step === "captcha-ok") return detail.ms ? `${(detail.ms / 1000).toFixed(1)}s` : "";
+  if (step === "fingerprint-ok") {
+    if (!detail.visitorId) return "";
+    const p = detail.platform ? ` · ${detail.platform}` : "";
+    return `${detail.visitorId}${p}`;
+  }
   return "";
+}
+
+/**
+ * Human-readable failure line.
+ *
+ * Errors used to be truncated to 80/160 characters, which cut the upstream's
+ * JSON body off exactly where the useful part lives — a run would report
+ * `sign-up: HTTP 400 — {"message":"Disposable email addres…` and leave the
+ * reader guessing. This pulls out the fields that actually identify the
+ * problem, and keeps the raw body when it is short enough to matter.
+ *
+ * @param {Error & {step?: string, status?: number, body?: string}} err
+ */
+function describeError(err) {
+  const parts = [];
+  if (err.step) parts.push(`[${err.step}]`);
+  if (err.status) parts.push(`HTTP ${err.status}`);
+
+  // Upstream errors are JSON; surface `code` and `message` explicitly rather
+  // than letting a truncated blob stand in for them.
+  const raw = String(err.body ?? "");
+  let detail = "";
+  if (raw) {
+    try {
+      const j = JSON.parse(raw);
+      const inner = j?.json ?? j;
+      const code = inner?.code ?? inner?.error?.code;
+      const msg = inner?.message ?? inner?.error?.message ?? inner?.error;
+      detail = [code, msg].filter(Boolean).join(": ");
+    } catch { /* not JSON — fall through to the raw text */ }
+    if (!detail) detail = raw.replace(/\s+/g, " ").slice(0, 300);
+  }
+  if (!detail) detail = err.message ?? String(err);
+
+  parts.push(detail);
+  // Network-level causes (ECONNRESET, ETIMEDOUT) hide inside `cause`, and are
+  // usually the whole story for a "fetch failed".
+  const cause = err.cause?.code ?? err.cause?.message;
+  if (cause) parts.push(`(${cause})`);
+  return parts.join(" ");
 }
 
 /** Errors that must not be retried — retrying cannot possibly help. */
@@ -107,12 +153,14 @@ function randomPassword() {
  * @param {AbortSignal} [signal]
  * @returns {Promise<object>} the persisted, active account row
  */
-export async function registerOne(deps, { onStep = () => {}, signal } = {}) {
+export async function registerOne(deps, { onStep = () => {}, onNote = () => {}, signal } = {}) {
   const { store, mail, proxies, config } = deps;
   const step = (name, detail) => {
     onStep(name, detail);
     log.debug(`步骤: ${name}`, detail);
   };
+  /** Free-form note for the live log — warnings that are not a pipeline step. */
+  const onStepLog = (line) => onNote(line);
 
   // 1. Mailbox first: if this fails there is nothing to persist yet.
   let mailbox;
@@ -165,9 +213,16 @@ export async function registerOne(deps, { onStep = () => {}, signal } = {}) {
     headless: config.captcha?.headless ?? true,
     browserPath: config.captcha?.browserPath ?? "",
   }).catch((err) => {
-    log.debug("真实指纹生成失败，回退合成设备", { err: err.message });
+    // Surfaced, not swallowed: a synthetic device still registers, but the
+    // operator should know the real one could not be produced.
+    onStepLog(`⚠ 真实指纹生成失败，回退合成设备: ${err.message}`);
+    log.debug("真实指纹生成失败", { err: err.message });
     return null;
   })) ?? makeDevice();
+  step("fingerprint-ok", {
+    visitorId: device.visitorId,
+    platform: device.components?.platform,
+  });
 
   const client = new ContextClient({
     dispatcher,
@@ -292,6 +347,7 @@ export async function registerBatch(deps, count, {
               const d = stepDetail(step, detail);
               onLog(`${label} ${STEP_LABEL[step] ?? step}${d ? " " + d : ""}`);
             },
+            onNote: (line) => onLog(`${label} ${line}`),
           });
         },
         {
@@ -303,7 +359,7 @@ export async function registerBatch(deps, count, {
           // way every time and just delays the batch finishing.
           shouldRetry: (e) => !e?.fatal && isTransient(e),
           onRetry: ({ attempt, delayMs, error }) =>
-            onLog(`${label} 失败(${error.message.slice(0, 80)})，${Math.round(delayMs / 1000)}s 后重试 [${attempt}/${maxRetries}]`),
+            onLog(`${label} ⚠ ${describeError(error)} → ${Math.round(delayMs / 1000)}s 后重试 [${attempt}/${maxRetries}]`),
         },
       );
       summary.succeeded++;
@@ -312,8 +368,8 @@ export async function registerBatch(deps, count, {
       return account;
     } catch (err) {
       summary.failed++;
-      onProgress({ index, label, status: "failed", error: err.message });
-      onLog(`${label} ❌ ${err.message.slice(0, 160)}`);
+      onProgress({ index, label, status: "failed", error: describeError(err) });
+      onLog(`${label} ❌ ${describeError(err)}`);
       if (err?.fatal) throw err; // abort the whole batch
       return null;
     }
