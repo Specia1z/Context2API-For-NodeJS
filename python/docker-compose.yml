@@ -1,0 +1,78 @@
+# 自建 Turnstile 打码服务
+#
+# 内存是这里的主要约束。实测 4 并发峰值约 1.7GB（Chrome 1652MB + Python
+# 73MB），所以 4G 机器建议 SOLVER_MAX_CONCURRENT=4，与中继同机则降到 2。
+# 空闲时不占浏览器内存 —— 窗口是按需启动的。
+
+services:
+  solver:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: turnstile-solver:latest
+    container_name: turnstile-solver
+    restart: unless-stopped
+
+    # 只暴露到回环。求解服务会执行浏览器并接受任意 websiteURL，
+    # 放到公网等于把浏览器交给别人。需要跨机访问时改成 "8191:8191"
+    # 并务必设置 SOLVER_KEY + 防火墙。
+    # SOLVER_BIND 控制宿主侧监听：
+    #   127.0.0.1  仅本机（默认，最安全）
+    #   ::1        仅本机 IPv6
+    #   0.0.0.0    所有 IPv4
+    #   ::         所有 IPv6 —— 注意 Docker 需开启 ip6tables 才生效
+    # 留空则监听全部地址（IPv4+IPv6），仅在已设 SOLVER_KEY 且有防火墙时使用。
+    ports:
+      - "${SOLVER_BIND:-127.0.0.1}:${SOLVER_PORT:-8191}:8191"
+
+    environment:
+      # 容器内必须监听通配地址，否则端口映射不通。
+      # dual = 同时监听 IPv4 与 IPv6（asyncio 为每个族各绑一个 socket）。
+      # 不要写 "::" —— 实测 IPV6_V6ONLY=1，IPv4 客户端会被拒绝。
+      SOLVER_HOST: "${SOLVER_HOST:-dual}"
+      SOLVER_PORT: "8191"
+      SOLVER_KEY: "${SOLVER_KEY:?必须设置 SOLVER_KEY，见 .env}"
+      SOLVER_HEADLESS: "${SOLVER_HEADLESS:-true}"
+      SOLVER_MAX_CONCURRENT: "${SOLVER_MAX_CONCURRENT:-4}"
+      SOLVER_TIMEOUT: "${SOLVER_TIMEOUT:-90}"
+      SOLVER_WINDOW_MAX_SOLVES: "${SOLVER_WINDOW_MAX_SOLVES:-50}"
+      SOLVER_WINDOW_MAX_AGE: "${SOLVER_WINDOW_MAX_AGE:-900}"
+
+    # Docker 默认 /dev/shm 只有 64MB，Chrome 渲染途中会崩。代码里已带
+    # --disable-dev-shm-usage 兜底，但把它调大才是正解。
+    shm_size: "1gb"
+
+    # 浏览器会派生大量子进程；不限制的话一次异常就能拖垮宿主。
+    pids_limit: 512
+
+    # mem_limit 而非 deploy.resources —— 后者只在 swarm 模式生效，
+    # 用 `docker compose up` 启动时会被静默忽略，限制等于没设。
+    # 达到上限时容器被 OOM kill（不是变慢），所以 .env 里留了余量。
+    mem_limit: ${SOLVER_MEM_LIMIT:-2g}
+
+    # 浏览器崩溃后进程可能残留，僵尸进程会累积占满 pids_limit。
+    init: true
+
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import sys, urllib.request
+          try:
+              r = urllib.request.urlopen("http://127.0.0.1:8191/health", timeout=3)
+              sys.exit(0 if r.status == 200 else 1)
+          except Exception:
+              sys.exit(1)
+      interval: 30s
+      timeout: 5s
+      # 首次启动要装浏览器缓存，给足时间再开始判定。
+      start_period: 20s
+      retries: 3
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

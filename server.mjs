@@ -55,6 +55,7 @@ import { registerGeminiRoutes } from "./src/gemini.mjs";
 import { ENABLE_UPSTREAM_SENTINEL, ENABLE_UPSTREAM_SENTINEL_STARTUP_CHECK } from "./src/config.mjs";
 import { notifyQuotaExhausted, checkQuotaAtStartup } from "./src/sentinel.mjs";
 import { verifyMailer } from "./src/mailer.mjs";
+import { sweepStaleProfiles } from "./src/pool/fingerprint.mjs";
 
 // ---------------------------------------------------------------------------
 // Express app
@@ -111,6 +112,14 @@ function maybeRunStartupQuotaCheck(reason) {
 let poolService = null;
 
 if (config.pool.mode === "embedded") {
+  // Reclaim browser profiles left by killed processes. Registration and
+  // fingerprinting each launch a browser, and a hard kill skips their cleanup —
+  // measured 769 orphaned ctx-fp-* directories in temp before this.
+  try {
+    const swept = sweepStaleProfiles();
+    if (swept) console.log(`[pool] 已清理 ${swept} 个残留浏览器 profile`);
+  } catch { /* best effort */ }
+
   poolService = new PoolService(config).start();
   app.use("/api", poolService.router());
   setKeyBackend(createBackend({ config, poolService }));

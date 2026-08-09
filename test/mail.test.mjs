@@ -10,7 +10,7 @@ import { test, describe, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import {
-  createMailProvider, TemporamProvider, extractOtp, randomLocalPart,
+  createMailProvider, TemporamProvider, CFMailProvider, extractOtp, randomLocalPart,
 } from "../src/pool/mail.mjs";
 
 let srv, baseUrl;
@@ -203,5 +203,59 @@ describe("helpers", () => {
   test("randomLocalPart honours the requested length", () => {
     assert.equal(randomLocalPart(8).length, 8);
     assert.match(randomLocalPart(8), /^[a-z0-9]{8}$/);
+  });
+});
+
+describe("cfmail 随机子域名", () => {
+  /** Captures the request body so the wire format can be asserted. */
+  function stubProvider({ responseAddress } = {}) {
+    const sent = [];
+    const p = new CFMailProvider({
+      baseUrl: "https://mail.example.com",
+      adminAuth: "secret",
+      domain: "pokemon.us.ci",
+    });
+    p._json = async (method, path, opts) => {
+      sent.push({ method, path, body: opts?.body });
+      return { jwt: "jwt-token", ...(responseAddress ? { address: responseAddress } : {}) };
+    };
+    return { p, sent };
+  }
+
+  test("必须显式发送 enableRandomSubdomain，domain 保持基础域名", async () => {
+    // The API has no server-side "always randomise" switch: omit the field and
+    // you silently get a plain name@domain address instead.
+    const { p, sent } = stubProvider({ responseAddress: "test@ab12.pokemon.us.ci" });
+    await p.createMailbox("test");
+    assert.equal(sent[0].body.enableRandomSubdomain, true);
+    assert.equal(sent[0].body.domain, "pokemon.us.ci", "domain 应为基础域名");
+    assert.equal(sent[0].body.name, "test");
+  });
+
+  test("采用服务端返回的地址，而不是本地拼接", async () => {
+    // With a random subdomain the real address is name@<random>.<domain>.
+    // Composing it locally would have us poll the wrong mailbox — and register
+    // an account against an inbox we cannot read.
+    const { p } = stubProvider({ responseAddress: "test@ab12.pokemon.us.ci" });
+    const box = await p.createMailbox("test");
+    assert.equal(box.address, "test@ab12.pokemon.us.ci");
+    assert.equal(box.id, "test@ab12.pokemon.us.ci");
+  });
+
+  test("服务端未返回地址时回退到基础域名", async () => {
+    const { p } = stubProvider();
+    const box = await p.createMailbox("test");
+    assert.equal(box.address, "test@pokemon.us.ci");
+  });
+
+  test("可关闭随机子域名（部署不支持该特性时）", async () => {
+    const sent = [];
+    const p = new CFMailProvider({
+      baseUrl: "https://mail.example.com", adminAuth: "s",
+      domain: "pokemon.us.ci", randomSubdomain: false,
+    });
+    p._json = async (m, path, opts) => { sent.push(opts?.body); return { jwt: "t" }; };
+    await p.createMailbox("test");
+    assert.equal(sent[0].enableRandomSubdomain, false);
   });
 });

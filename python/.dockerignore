@@ -1,0 +1,4 @@
+# 只需要两个源文件（见 Dockerfile 的 COPY），其余都不该进镜像
+*
+!turnstile_solver.py
+!solver_service.py

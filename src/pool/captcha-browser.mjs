@@ -131,6 +131,27 @@ async function connect(wsUrl) {
   };
 }
 
+
+/**
+ * Delete a browser profile once the process has released it.
+ *
+ * kill() only signals; deleting straight away silently fails because Chrome's
+ * children still hold the directory, and `force: true` hides the error.
+ * Measured: hundreds of orphaned profiles accumulated in temp before this.
+ */
+async function removeProfile(dir, child) {
+  for (let i = 0; i < 20 && child?.exitCode === null; i++) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  for (let attempt = 0; attempt < 10; attempt++) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+      if (!existsSync(dir)) return;
+    } catch { /* retry while handles drain */ }
+    await new Promise((r) => setTimeout(r, 100 * (attempt + 1)));
+  }
+}
+
 /** Exposed for the port-collision regression test. */
 export const __freePortForTest = freePort;
 
@@ -182,7 +203,7 @@ async function headlessUa(exe) {
     }
   } finally {
     try { child.kill(); } catch { /* already gone */ }
-    try { rmSync(probeProfile, { recursive: true, force: true }); } catch { /* ignore */ }
+    await removeProfile(probeProfile, child);
   }
 
   log.warn("无法探测浏览器 UA，使用兜底值", { fallback });
@@ -366,6 +387,6 @@ export async function solveWithBrowser({
     try { child.kill(); } catch { /* already gone */ }
     // Best-effort: the profile dir is a temp dir, and Chrome may still hold a
     // handle for a moment on Windows.
-    try { rmSync(profile, { recursive: true, force: true }); } catch { /* ignore */ }
+    await removeProfile(profile, child);
   }
 }

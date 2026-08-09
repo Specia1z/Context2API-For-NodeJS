@@ -47,134 +47,156 @@ import time
 import uuid
 from typing import Any, Optional
 
-from turnstile_solver import CaptchaError, CaptchaSession, find_browser
+from turnstile_solver import (
+    CaptchaError, CaptchaSession, find_browser, sweep_stale_profiles,
+)
 
 HOST = os.environ.get("SOLVER_HOST", "127.0.0.1")
 PORT = int(os.environ.get("SOLVER_PORT", "8191"))
+
+# Listen address forms, and what each actually accepts:
+#
+#   127.0.0.1  IPv4 loopback only (default — see the security note below)
+#   ::1        IPv6 loopback only
+#   0.0.0.0    all IPv4
+#   ::         all IPv6 ONLY — measured IPV6_V6ONLY=1, so an IPv4 client gets
+#              ECONNREFUSED. This surprises people who expect Linux-style
+#              dual-stack from "::".
+#   dual       both: asyncio binds one socket per family (host=None). Use this
+#              rather than "::" when clients may arrive over either protocol.
+#
+# "dual" is spelled out instead of being inferred from "::" because silently
+# widening a requested bind address would be the wrong kind of helpful.
+DUAL_STACK_ALIASES = {"dual", "any", "*", "both"}
+
+
+def _bind_host(value: str):
+    """Translate SOLVER_HOST into what asyncio.start_server wants."""
+    return None if value.strip().lower() in DUAL_STACK_ALIASES else value
+
 # Optional shared secret. Empty means open — fine on loopback, not on a public
 # interface, so the banner says so explicitly.
 API_KEY = os.environ.get("SOLVER_KEY", "")
 HEADLESS = os.environ.get("SOLVER_HEADLESS", "true").lower() != "false"
-# Each session is a Chrome process. Default is deliberately small.
-MAX_SESSIONS = int(os.environ.get("SOLVER_MAX_SESSIONS", "3"))
+# In-flight renders allowed on the shared page. One browser serves all requests
+# (measured: 5 concurrent renders on one page in 8.7s, all tokens distinct), so
+# this bounds page resources rather than process count.
+MAX_CONCURRENT = int(os.environ.get("SOLVER_MAX_CONCURRENT", "6"))
 SOLVE_TIMEOUT = float(os.environ.get("SOLVER_TIMEOUT", "90"))
-# Sessions are retired on age and use count: a long-lived profile accumulates
-# Cloudflare state that eventually stops earning fresh tokens.
-SESSION_MAX_SOLVES = int(os.environ.get("SOLVER_SESSION_MAX_SOLVES", "20"))
-SESSION_MAX_AGE = float(os.environ.get("SOLVER_SESSION_MAX_AGE", "900"))
+# Rebuild the window periodically. Conservative rather than measured: verifying
+# whether a page really degrades would have cost a 20-solve endurance run.
+WINDOW_MAX_SOLVES = int(os.environ.get("SOLVER_WINDOW_MAX_SOLVES", "50"))
+WINDOW_MAX_AGE = float(os.environ.get("SOLVER_WINDOW_MAX_AGE", "900"))
 # Finished tasks are kept briefly so a poller can still collect the result.
 TASK_TTL = 300.0
 
 
-class _Pooled:
-    """One reusable session plus the bookkeeping to retire it."""
+class SharedWindow:
+    """One browser, one page, all requests.
 
-    def __init__(self, session: CaptchaSession) -> None:
-        self.session = session
-        self.created = time.monotonic()
-        self.solves = 0
+    Measured against real Cloudflare: a single page renders several widgets
+    concurrently and each returns a DISTINCT token — 3 at once in 5.8s, 5 at
+    once in 8.7s. So concurrency does not need a browser per request, which is
+    what the previous pool did; memory drops from N x ~300MB to one browser.
 
-    def expired(self) -> bool:
-        return (
-            self.solves >= SESSION_MAX_SOLVES
-            or time.monotonic() - self.created > SESSION_MAX_AGE
-        )
+    The trade-off is a single point of failure: if the page wedges, every request
+    fails. Hence the rebuild rules below and the retry in solve().
 
-
-class SolverPool:
-    """Keyed pool of browser sessions.
-
-    Keyed by (origin, siteKey, headless): a session's page is bound to one
-    origin and one site key, so sessions cannot be shared across them.
+    Keyed by (origin, siteKey): the page is bound to one origin and one site key,
+    so a different pair needs its own window.
     """
 
     def __init__(self) -> None:
-        self._idle: dict[tuple, list[_Pooled]] = {}
-        self._lock = asyncio.Lock()
-        self._slots = asyncio.Semaphore(MAX_SESSIONS)
-        self.live = 0
+        self._windows: dict[tuple, CaptchaSession] = {}
+        self._meta: dict[tuple, dict] = {}
+        # Per-key lock so two requests cannot both build the same window.
+        self._locks: dict[tuple, asyncio.Lock] = {}
+        # Caps in-flight renders. One page can serve many, but not unbounded:
+        # each pending widget holds page resources.
+        self._slots = asyncio.Semaphore(MAX_CONCURRENT)
         self.solved = 0
         self.failed = 0
+        self.rebuilds = 0
+
+    def _lock(self, key: tuple) -> asyncio.Lock:
+        if key not in self._locks:
+            self._locks[key] = asyncio.Lock()
+        return self._locks[key]
+
+    async def _window(self, key: tuple, origin: str, site_key: str) -> CaptchaSession:
+        async with self._lock(key):
+            session = self._windows.get(key)
+            meta = self._meta.get(key)
+            # Rebuild on age or use count. Not measured to be necessary — a
+            # 20-solve endurance run would have cost 20 real solves — so this is
+            # a deliberately conservative guard against a page that has
+            # accumulated too much state to keep earning fresh tokens.
+            if session is not None and meta is not None:
+                stale = (
+                    meta["solves"] >= WINDOW_MAX_SOLVES
+                    or time.monotonic() - meta["created"] > WINDOW_MAX_AGE
+                )
+                if stale:
+                    await self._retire(key)
+                    session = None
+
+            if session is None:
+                session = CaptchaSession(
+                    site_key=site_key, origin=origin,
+                    headless=HEADLESS, timeout=SOLVE_TIMEOUT,
+                )
+                await session.open()
+                self._windows[key] = session
+                self._meta[key] = {"created": time.monotonic(), "solves": 0}
+                self.rebuilds += 1
+            return session
+
+    async def _retire(self, key: tuple) -> None:
+        session = self._windows.pop(key, None)
+        self._meta.pop(key, None)
+        if session is not None:
+            try:
+                await session.close()
+            except Exception:
+                pass
 
     async def solve(self, website_url: str, site_key: str) -> str:
         origin = _origin_of(website_url)
-        key = (origin, site_key, HEADLESS)
+        key = (origin, site_key)
 
-        # Bound total browsers. Waiters queue here rather than launching.
         async with self._slots:
-            pooled = await self._take(key)
-            fresh = pooled is None
-            if pooled is None:
-                session = CaptchaSession(
-                    site_key=site_key, origin=origin,
-                    headless=HEADLESS, timeout=SOLVE_TIMEOUT,
-                )
-                await session.open()
-                pooled = _Pooled(session)
-                self.live += 1
-
+            session = await self._window(key, origin, site_key)
             try:
-                token = await pooled.session.solve()
+                token = await session.solve()
             except Exception:
-                # Never return a broken session to the pool — a session whose
-                # page is wedged would fail every request that reused it.
-                await self._discard(pooled)
+                # A wedged page would fail every subsequent request, so drop it
+                # and try once on a fresh one before giving up.
                 self.failed += 1
-                if fresh:
-                    raise
-                # A reused session may simply have gone stale; one retry on a
-                # brand-new session distinguishes that from a real failure.
-                session = CaptchaSession(
-                    site_key=site_key, origin=origin,
-                    headless=HEADLESS, timeout=SOLVE_TIMEOUT,
-                )
-                await session.open()
-                pooled = _Pooled(session)
-                self.live += 1
-                token = await pooled.session.solve()
+                await self._retire(key)
+                session = await self._window(key, origin, site_key)
+                token = await session.solve()
 
-            pooled.solves += 1
+            meta = self._meta.get(key)
+            if meta is not None:
+                meta["solves"] += 1
             self.solved += 1
-            if pooled.expired():
-                await self._discard(pooled)
-            else:
-                async with self._lock:
-                    self._idle.setdefault(key, []).append(pooled)
             return token
 
-    async def _take(self, key: tuple) -> Optional[_Pooled]:
-        async with self._lock:
-            bucket = self._idle.get(key) or []
-            while bucket:
-                pooled = bucket.pop()
-                if not pooled.expired():
-                    return pooled
-                asyncio.create_task(self._discard(pooled))
-            return None
-
-    async def _discard(self, pooled: _Pooled) -> None:
-        try:
-            await pooled.session.close()
-        except Exception:
-            pass
-        self.live = max(0, self.live - 1)
-
     async def close_all(self) -> None:
-        async with self._lock:
-            buckets = list(self._idle.values())
-            self._idle.clear()
-        for bucket in buckets:
-            for pooled in bucket:
-                await self._discard(pooled)
+        for key in list(self._windows):
+            await self._retire(key)
 
     def stats(self) -> dict:
-        idle = sum(len(b) for b in self._idle.values())
         return {
-            "live_sessions": self.live,
-            "idle_sessions": idle,
-            "max_sessions": MAX_SESSIONS,
+            "windows": len(self._windows),
+            "max_concurrent": MAX_CONCURRENT,
+            "in_flight": MAX_CONCURRENT - self._slots._value,
             "solved": self.solved,
             "failed": self.failed,
+            "rebuilds": self.rebuilds,
+            "solves_per_window": {
+                f"{k[0]}|{k[1][:10]}": v["solves"] for k, v in self._meta.items()
+            },
         }
 
 
@@ -224,7 +246,7 @@ class Registry:
             self._tasks.pop(tid, None)
 
 
-POOL = SolverPool()
+POOL = SharedWindow()
 TASKS = Registry()
 
 
@@ -299,7 +321,7 @@ async def _handle(path: str, body: dict) -> tuple[int, dict]:
         # than reporting something true.
         return 200, {
             "errorId": 0,
-            "balance": max(0, MAX_SESSIONS - st["live_sessions"]),
+            "balance": max(0, MAX_CONCURRENT - st["in_flight"]),
             "packages": [],
             "pool": st,
         }
@@ -365,17 +387,34 @@ async def main() -> None:
         raise SystemExit("未找到可用浏览器（Chrome / Edge / Chromium）")
 
     exe = find_browser("")
-    server = await asyncio.start_server(_client, HOST, PORT)
-    exposed = HOST not in ("127.0.0.1", "localhost", "::1")
+    # Reclaim profiles left by processes that were killed rather than closed —
+    # a hard kill skips close(), and they accumulate (measured: 51 orphaned
+    # directories after a series of test runs).
+    swept = sweep_stale_profiles()
+    server = await asyncio.start_server(_client, _bind_host(HOST), PORT)
+    # Report the sockets actually bound rather than the requested string: with
+    # "dual" there are two, and with "::" only IPv6 is reachable — both worth
+    # seeing before wondering why a client cannot connect.
+    bound = []
+    for sock in server.sockets:
+        family = "IPv6" if sock.family.name == "AF_INET6" else "IPv4"
+        addr, port = sock.getsockname()[:2]
+        bound.append(f"{family} {addr}:{port}")
+    LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+    exposed = HOST not in LOOPBACK
     print("=" * 62)
     print("  Turnstile 求解服务（CapSolver 兼容）")
-    print(f"  监听      http://{HOST}:{PORT}")
+    print(f"  监听      {' + '.join(bound)}")
+    if HOST.strip() == "::":
+        print("            ⚠ \"::\" 仅接受 IPv6；需同时支持 IPv4 请用 SOLVER_HOST=dual")
     print(f"  浏览器    {exe}")
     print(f"  平台      {sys.platform}"
           + ("  （已启用 --no-sandbox / --disable-dev-shm-usage）"
              if sys.platform.startswith("linux") else ""))
     print(f"  无头      {HEADLESS}")
-    print(f"  会话上限  {MAX_SESSIONS}（每个会话一个浏览器进程）")
+    print(f"  并发上限  {MAX_CONCURRENT}（共用单个浏览器窗口）")
+    if swept:
+        print(f"  已清理    {swept} 个残留浏览器 profile")
     if API_KEY:
         print("  鉴权      clientKey 校验已开启")
     else:

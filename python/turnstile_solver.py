@@ -118,6 +118,41 @@ class CaptchaError(Exception):
     """Solving failed. Message is safe to surface to an operator."""
 
 
+def sweep_stale_profiles(prefix: str = "ctx-", max_age_seconds: float = 3600.0) -> int:
+    """Delete leftover temp profiles from processes that died without cleanup.
+
+    close() removes its own profile, but a hard kill (Ctrl-C, OOM, SIGKILL)
+    skips that path entirely — a test run left 51 orphaned directories behind,
+    each holding a browser profile. Called at service start so they do not
+    accumulate indefinitely.
+
+    Only touches directories older than max_age_seconds, so a concurrently
+    running solver's profile is never removed.
+    """
+    root = tempfile.gettempdir()
+    removed = 0
+    now = time.time()
+    try:
+        entries = os.listdir(root)
+    except OSError:
+        return 0
+    for name in entries:
+        if not name.startswith(prefix):
+            continue
+        path = os.path.join(root, name)
+        if not os.path.isdir(path):
+            continue
+        try:
+            if now - os.path.getmtime(path) < max_age_seconds:
+                continue
+        except OSError:
+            continue
+        shutil.rmtree(path, ignore_errors=True)
+        if not os.path.isdir(path):
+            removed += 1
+    return removed
+
+
 def find_browser(explicit: str = "") -> Optional[str]:
     if explicit:
         return explicit if os.path.exists(explicit) else None

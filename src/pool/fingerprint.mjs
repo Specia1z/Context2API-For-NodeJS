@@ -29,7 +29,7 @@
  * must execute on the site's own https page rather than about:blank.
  */
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, existsSync, readdirSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:net";
@@ -332,6 +332,53 @@ export async function computeRealFingerprint({
   } finally {
     try { ws?.close(); } catch { /* already closed */ }
     try { child.kill(); } catch { /* already gone */ }
-    try { rmSync(profileDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    // Deleting immediately after kill() silently fails: Chrome's child
+    // processes still hold the directory open, and `force: true` swallows the
+    // error. Measured 769 orphaned ctx-fp-* profiles in temp before this.
+    await removeProfile(profileDir, child);
   }
+}
+
+/**
+ * Delete a browser profile once the process has actually released it.
+ *
+ * kill() only signals. Waiting for exit, then retrying the delete, is what
+ * makes it stick on Windows.
+ */
+async function removeProfile(dir, child) {
+  for (let i = 0; i < 20 && child.exitCode === null; i++) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  for (let attempt = 0; attempt < 10; attempt++) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+      if (!existsSync(dir)) return;
+    } catch { /* retry */ }
+    await new Promise((r) => setTimeout(r, 100 * (attempt + 1)));
+  }
+}
+
+/**
+ * Reclaim profiles left by processes that died without cleanup.
+ *
+ * A hard kill (Ctrl-C, crash) skips the finally block entirely, so these
+ * accumulate. Only touches directories older than maxAgeMs so a concurrently
+ * running solve is never disturbed.
+ */
+export function sweepStaleProfiles(prefix = "ctx-", maxAgeMs = 3_600_000) {
+  let removed = 0;
+  const root = tmpdir();
+  let names = [];
+  try { names = readdirSync(root); } catch { return 0; }
+  for (const name of names) {
+    if (!name.startsWith(prefix)) continue;
+    const path = join(root, name);
+    try {
+      const st = statSync(path);
+      if (!st.isDirectory() || Date.now() - st.mtimeMs < maxAgeMs) continue;
+      rmSync(path, { recursive: true, force: true });
+      if (!existsSync(path)) removed++;
+    } catch { /* in use or already gone */ }
+  }
+  return removed;
 }

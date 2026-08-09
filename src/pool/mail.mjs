@@ -142,9 +142,13 @@ class BaseProvider {
 
 /** cloudflare_temp_email. Each mailbox gets its own JWT from /api/new_address. */
 export class CFMailProvider extends BaseProvider {
-  constructor({ baseUrl, adminAuth, domain, dispatcher }) {
+  constructor({ baseUrl, adminAuth, domain, dispatcher, randomSubdomain = true }) {
     super({ baseUrl, domain, dispatcher });
     this.adminAuth = adminAuth;
+    // Random subdomain per mailbox: addresses then sit on
+    // <random>.<domain> instead of all sharing one host, so a batch is not
+    // linkable by domain alone. Off only if a deployment lacks the feature.
+    this.randomSubdomain = randomSubdomain;
     // Older deployments lack /api/parsed_mails; latch the fallback once we see
     // a 404 rather than paying a failed request on every poll.
     this.useRawFallback = false;
@@ -155,13 +159,27 @@ export class CFMailProvider extends BaseProvider {
   }
 
   async createMailbox(name = randomLocalPart()) {
+    // enableRandomSubdomain must be sent explicitly — there is no server-side
+    // "always randomise" switch, so omitting it yields a plain
+    // name@<domain> address. `domain` stays the BASE domain; the server
+    // appends the random label itself.
     const data = await this._json("POST", "/api/new_address", {
       headers: { "x-admin-auth": this.adminAuth },
-      body: { enablePrefix: false, name, domain: this.domain },
+      body: {
+        enablePrefix: false,
+        name,
+        domain: this.domain,
+        enableRandomSubdomain: this.randomSubdomain,
+      },
     });
     const jwt = data?.jwt;
     if (!jwt) throw new Error("cfmail 未返回 jwt");
-    return { address: `${name}@${this.domain}`, id: name, token: jwt };
+    // Trust the server's address, never a locally reassembled one. With a random
+    // subdomain the real address is name@<random>.<domain>, so composing it here
+    // would silently produce a mailbox we then poll at the wrong address — and
+    // the account would be registered against an inbox we cannot read.
+    const address = data?.address || `${name}@${this.domain}`;
+    return { address, id: address, token: jwt };
   }
 
   async pollOtp(mailbox) {
@@ -380,7 +398,7 @@ export class TemporamProvider extends BaseProvider {
  * than at the first registration attempt.
  */
 export function createMailProvider(cfg, { dispatcher } = {}) {
-  const { provider, baseUrl, adminAuth, apiKey, domain, expiresIn } = cfg;
+  const { provider, baseUrl, adminAuth, apiKey, domain, expiresIn, randomSubdomain } = cfg;
 
   // temporam is a public service: no credentials, and the base URL defaults to
   // the official site, so it works with an entirely empty configuration.
@@ -396,5 +414,10 @@ export function createMailProvider(cfg, { dispatcher } = {}) {
   }
   if (!adminAuth) throw new Error("cfmail 需要 MAIL_ADMIN_AUTH");
   if (!domain) throw new Error("cfmail 需要 MAIL_DOMAIN");
-  return new CFMailProvider({ baseUrl, adminAuth, domain, dispatcher });
+  return new CFMailProvider({
+    baseUrl, adminAuth, domain, dispatcher,
+    // Default on: without it every mailbox shares one host, which makes a
+    // batch linkable by domain alone.
+    randomSubdomain: randomSubdomain !== false,
+  });
 }

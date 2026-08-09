@@ -17,7 +17,7 @@
  * Callers must close() — the process would otherwise outlive the registration.
  */
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { findBrowser, __freePortForTest as freePort, headlessUa } from "./captcha-browser.mjs";
@@ -233,8 +233,17 @@ export class CaptchaSession {
     try { this.child?.kill(); } catch { /* already gone */ }
     this.child = null;
     if (this.profileDir) {
-      try { rmSync(this.profileDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      const dir = this.profileDir;
       this.profileDir = null;
+      // Retry: deleting right after kill() silently fails while Chrome's
+      // children still hold the directory open.
+      for (let attempt = 0; attempt < 10; attempt++) {
+        try {
+          rmSync(dir, { recursive: true, force: true });
+          if (!existsSync(dir)) break;
+        } catch { /* retry */ }
+        await new Promise((r) => setTimeout(r, 100 * (attempt + 1)));
+      }
     }
   }
 }

@@ -212,6 +212,11 @@ function build() {
         apiKey: str("MAIL_API_KEY"),
         domain: str("MAIL_DOMAIN"),
         expiresIn: int("MAIL_EXPIRES_IN", 0, { min: 0 }),
+        // cfmail only: request a random subdomain per mailbox
+        // (name@<random>.<domain>). The API has no server-side "always
+        // randomise" switch, so it must be sent explicitly. Set false for a
+        // deployment that lacks the feature.
+        randomSubdomain: bool("MAIL_RANDOM_SUBDOMAIN", true),
       },
       // Optional anti-bot fallback. Measured 2026-08: upstream never demands
       // it, so this stays off the happy path entirely.
