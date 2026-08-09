@@ -30,7 +30,8 @@ import { EventEmitter } from "node:events";
 import { Status } from "./store.mjs";
 import { ContextClient, isTransient } from "./contextai.mjs";
 import { humanLocalPart } from "./names.mjs";
-import { serializeDevice } from "./device.mjs";
+import { serializeDevice, makeDevice } from "./device.mjs";
+import { computeRealFingerprint } from "./fingerprint.mjs";
 import { Semaphore, sleep, retry } from "../core/concurrency.mjs";
 import { createLogger } from "../core/logger.mjs";
 
@@ -54,6 +55,7 @@ const LAUNCH_SPACING_MS = 400;
 const STEP_LABEL = {
   mailbox: "📮 申请邮箱",
   egress: "🌐 分配出口",
+  fingerprint: "🔍 生成设备指纹",
   "sign-up": "📝 注册账号",
   captcha: "🛡 人机验证",
   "captcha-ok": "🛡 验证通过",
@@ -153,8 +155,23 @@ export async function registerOne(deps, { onStep = () => {}, signal } = {}) {
   const { proxy, dispatcher, label } = proxies.next();
   step("egress", { via: label });
 
+  // Real fingerprint, computed by an actual browser running the site's own
+  // algorithm — canvas is genuinely rendered rather than invented. Falls back
+  // to the synthetic generator when no browser is available (capsolver-only
+  // hosts), since a plausible synthetic device beats no X-Visitor-Id at all.
+  step("fingerprint");
+  const device = (await computeRealFingerprint({
+    origin: config.baseUrl || undefined,
+    headless: config.captcha?.headless ?? true,
+    browserPath: config.captcha?.browserPath ?? "",
+  }).catch((err) => {
+    log.debug("真实指纹生成失败，回退合成设备", { err: err.message });
+    return null;
+  })) ?? makeDevice();
+
   const client = new ContextClient({
     dispatcher,
+    device,
     powEnabled: config.powEnabled,
     captcha: config.captcha,
     // Browser-mode solving needs the proxy as a URL for --proxy-server; the
