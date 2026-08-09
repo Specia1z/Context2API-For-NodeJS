@@ -18,6 +18,7 @@ import { JobRunner } from "./registrar.mjs";
 import { refreshAll, reportBadKey } from "./credits.mjs";
 import { Autofiller } from "./autofill.mjs";
 import { createPoolRouter } from "./api.mjs";
+import { findBrowser } from "./captcha-browser.mjs";
 import { shutdown as powShutdown } from "./pow.mjs";
 import { createLogger } from "../core/logger.mjs";
 import { getCacheSettings, setCacheSettings } from "../config.mjs";
@@ -32,6 +33,11 @@ const SETTING_KEYS = [
   "registrar.concurrency", "registrar.keyName", "registrar.accountPassword",
   "registrar.otpTimeoutSec", "registrar.skipOtp", "registrar.maxRetries",
   "registrar.powEnabled",
+  // Cloudflare Turnstile. The API key belongs here with the other secrets so
+  // it can be set from the UI without a file edit + restart.
+  "registrar.captcha.mode", "registrar.captcha.apiKey", "registrar.captcha.siteKey",
+  "registrar.captcha.timeoutMs", "registrar.captcha.headless",
+  "registrar.captcha.browserPath",
   // Relay-side prompt caching. Persisted here because this is the only DB in
   // the process and the WebUI that edits it is served by the pool; the relay
   // itself (src/config.mjs) remains the source of truth at request time.
@@ -86,7 +92,13 @@ export class PoolService {
     // them, and requiring a file edit + restart to fix a typo is a poor loop
     // for the one setting most likely to be wrong on a fresh install.
     // Precedence is DB > .env so a UI change wins and survives a restart.
-    this.settings = { registrar: { ...config.registrar, mail: { ...config.registrar.mail } } };
+    this.settings = {
+      registrar: {
+        ...config.registrar,
+        mail: { ...config.registrar.mail },
+        captcha: { ...config.registrar.captcha },
+      },
+    };
     // Relay cache settings are owned by src/config.mjs (it applies them per
     // request); this node is only the persistence mirror, seeded from the live
     // values so #loadPersistedSettings can type-coerce against them.
@@ -239,6 +251,18 @@ export class PoolService {
         skipOtp: this.settings.registrar.skipOtp,
         maxRetries: this.settings.registrar.maxRetries,
         powEnabled: this.settings.registrar.powEnabled,
+        captcha: {
+          mode: this.settings.registrar.captcha.mode,
+          // Masked — the raw key must never leave the server.
+          apiKey: mask(this.settings.registrar.captcha.apiKey),
+          apiKeySet: Boolean(this.settings.registrar.captcha.apiKey),
+          siteKey: this.settings.registrar.captcha.siteKey,
+          timeoutMs: this.settings.registrar.captcha.timeoutMs,
+          headless: this.settings.registrar.captcha.headless,
+          browserPath: this.settings.registrar.captcha.browserPath,
+          // Lets the UI warn before a browser-mode run fails at signup time.
+          browserFound: Boolean(findBrowser(this.settings.registrar.captcha.browserPath)),
+        },
       },
       status: {
         mailReady: Boolean(this.mail),
@@ -302,6 +326,29 @@ export class PoolService {
       set("registrar.maxRetries", Math.max(0, Math.min(10, Number(rp.maxRetries) || 0)));
     }
     if (typeof rp.powEnabled === "boolean") set("registrar.powEnabled", rp.powEnabled);
+
+    // Turnstile solving.
+    const cap = rp.captcha;
+    if (cap && typeof cap === "object") {
+      if (["capsolver", "browser", "off"].includes(cap.mode)) {
+        set("registrar.captcha.mode", cap.mode);
+      }
+      // Same blank-means-keep rule as the other secrets: the UI only ever sees
+      // a masked placeholder, so treating blank as "clear" would wipe the key
+      // whenever an unrelated field is edited.
+      if (typeof cap.apiKey === "string" && cap.apiKey && !/^\*+$/.test(cap.apiKey)) {
+        set("registrar.captcha.apiKey", cap.apiKey);
+      }
+      if (typeof cap.siteKey === "string") set("registrar.captcha.siteKey", cap.siteKey.trim());
+      if (cap.timeoutMs !== undefined) {
+        set("registrar.captcha.timeoutMs",
+          Math.max(10_000, Math.min(300_000, Number(cap.timeoutMs) || 120_000)));
+      }
+      if (typeof cap.headless === "boolean") set("registrar.captcha.headless", cap.headless);
+      if (typeof cap.browserPath === "string") {
+        set("registrar.captcha.browserPath", cap.browserPath.trim());
+      }
+    }
     if (typeof rp.accountPassword === "string" && rp.accountPassword && !/^\*+$/.test(rp.accountPassword)) {
       set("registrar.accountPassword", rp.accountPassword);
     }

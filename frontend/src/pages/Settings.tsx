@@ -8,8 +8,25 @@ import {
 import { cn } from "@/lib/utils";
 import {
   Mail, CheckCircle2, XCircle, FlaskConical, Save, Info, Database, UserPlus,
-  AlertTriangle, RotateCcw,
+  AlertTriangle, RotateCcw, ShieldCheck,
 } from "lucide-react";
+
+/** Inline advisory line. Warnings here are load-bearing — several captcha
+ *  settings fail at registration time rather than at save time. */
+function Note({ tone, children }: { tone: "warn" | "ok"; children: React.ReactNode }) {
+  const Icon = tone === "warn" ? AlertTriangle : CheckCircle2;
+  return (
+    <div className={cn(
+      "flex items-start gap-1.5 rounded-md px-2.5 py-2 text-[11px] leading-relaxed",
+      tone === "warn"
+        ? "bg-amber-500/10 text-amber-700 dark:text-amber-400"
+        : "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400",
+    )}>
+      <Icon className="mt-px size-3.5 shrink-0" />
+      <span className="min-w-0">{children}</span>
+    </div>
+  );
+}
 
 /**
  * Prompt-cache strategies. Wording matters here: the wrong pick costs money
@@ -167,6 +184,11 @@ export default function Settings({ notify }: { notify: (k: "ok" | "err", t: stri
   const provider = PROVIDERS.find((p) => p.id === mail.provider) ?? PROVIDERS[0];
   const setM = (k: string, v: any) => { setMail((m) => ({ ...m, [k]: v })); setDirty((d) => ({ ...d, mail: true })); setTest(null); };
   const setR = (k: string, v: any) => { setReg((r) => ({ ...r, [k]: v })); setDirty((d) => ({ ...d, reg: true })); };
+  /** Nested setter for the captcha sub-object. */
+  const setCap = (k: string, v: any) => {
+    setReg((r) => ({ ...r, captcha: { ...(r.captcha ?? {}), [k]: v } }));
+    setDirty((d) => ({ ...d, reg: true }));
+  };
   const setC = (k: keyof CacheSettings, v: any) => { setCache((c) => ({ ...c, [k]: v })); setDirty((d) => ({ ...d, cache: true })); };
 
   /** Drop masked placeholders so a blank secret means "keep existing". */
@@ -190,6 +212,14 @@ export default function Settings({ notify }: { notify: (k: "ok" | "err", t: stri
     if (typeof reg.accountPassword === "string" && reg.accountPassword && !/^\*+$/.test(reg.accountPassword)) {
       r.accountPassword = reg.accountPassword;
     }
+    const c = reg.captcha ?? {};
+    const cap: Record<string, any> = {
+      mode: c.mode, siteKey: c.siteKey ?? "", timeoutMs: c.timeoutMs,
+      headless: c.headless, browserPath: c.browserPath ?? "",
+    };
+    // Same masked-placeholder rule as the other secrets.
+    if (typeof c.apiKey === "string" && c.apiKey && !/^\*+$/.test(c.apiKey)) cap.apiKey = c.apiKey;
+    r.captcha = cap;
     return r;
   };
 
@@ -388,6 +418,118 @@ export default function Settings({ notify }: { notify: (k: "ok" | "err", t: stri
           </CardBody>
         </Card>
       </div>
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-1.5">
+            <ShieldCheck className="size-4" /> 人机验证（Cloudflare Turnstile）
+          </CardTitle>
+        </CardHeader>
+        <CardBody className="space-y-3">
+          <p className="text-[11px] leading-relaxed text-muted-foreground">
+            上游注册 / 登录已启用 Turnstile，令牌通过 <code className="rounded bg-secondary/60 px-1">x-captcha-response</code> 头提交。
+            上游会真正向 Cloudflare 校验，伪造令牌返回 403，因此必须真实求解。
+          </p>
+
+          <Segmented
+            options={[
+              { v: "capsolver", label: "CapSolver" },
+              { v: "browser", label: "本机浏览器" },
+              { v: "off", label: "关闭" },
+            ]}
+            value={reg.captcha?.mode ?? "capsolver"}
+            onChange={(v) => setCap("mode", v)}
+          />
+
+          {(reg.captcha?.mode ?? "capsolver") === "capsolver" && (
+            <div className="space-y-3">
+              <p className="text-[11px] leading-relaxed text-muted-foreground">
+                调用打码服务，无需浏览器与图形环境 —— 服务器部署首选。按次计费。
+              </p>
+              <Field label="CapSolver API Key" hint="留空表示保持现有值不变">
+                <Input
+                  type="password"
+                  placeholder={reg.captcha?.apiKeySet ? "已配置，留空则不修改" : "CAP-XXXXXXXX…"}
+                  value={reg.captcha?.apiKey ?? ""}
+                  onChange={(e) => setCap("apiKey", e.target.value)}
+                />
+              </Field>
+              {!reg.captcha?.apiKeySet && !reg.captcha?.apiKey && (
+                <Note tone="warn">未配置 API Key，注册将在人机验证处失败。</Note>
+              )}
+            </div>
+          )}
+
+          {reg.captcha?.mode === "browser" && (
+            <div className="space-y-3">
+              <p className="text-[11px] leading-relaxed text-muted-foreground">
+                在本机启动 Chrome / Edge 加载真实验证框求解，免费、无需第三方账号，
+                但需要浏览器与图形环境。
+              </p>
+              <ToggleRow
+                title="无头模式"
+                desc="实测：无头时 Cloudflare 拒绝签发令牌（60s 无结果）；有头约 9s 成功。建议保持关闭。"
+                checked={reg.captcha?.headless ?? false}
+                onChange={(v) => setCap("headless", v)}
+              />
+              {reg.captcha?.headless && (
+                <Note tone="warn">
+                  无头模式实测无法通过 Cloudflare，开启后注册大概率失败。
+                </Note>
+              )}
+              <Field label="浏览器路径" hint="留空自动探测 Chrome / Edge / Chromium">
+                <Input
+                  placeholder="留空即自动探测"
+                  value={reg.captcha?.browserPath ?? ""}
+                  onChange={(e) => setCap("browserPath", e.target.value)}
+                />
+              </Field>
+              {reg.captcha?.browserFound === false && (
+                <Note tone="warn">
+                  未在本机找到可用浏览器。请填写路径，或改用 CapSolver。
+                  Linux 无图形环境可用 <code>xvfb-run</code> 启动本服务。
+                </Note>
+              )}
+              {reg.captcha?.browserFound === true && (
+                <Note tone="ok">已检测到可用浏览器。</Note>
+              )}
+            </div>
+          )}
+
+          {reg.captcha?.mode === "off" && (
+            <Note tone="warn">
+              已关闭求解。上游当前强制人机验证，注册与登录会直接失败。
+            </Note>
+          )}
+
+          {reg.captcha?.mode !== "off" && (
+            <div className="grid grid-cols-2 gap-3">
+              <Field label="求解超时（秒）" hint="10–300">
+                <Input
+                  type="number" min={10} max={300}
+                  value={Math.round((reg.captcha?.timeoutMs ?? 120000) / 1000)}
+                  onChange={(e) => setCap("timeoutMs",
+                    Math.max(10, Math.min(300, +e.target.value || 120)) * 1000)}
+                />
+              </Field>
+              <Field label="Site Key" hint="留空自动从上游读取，可跟随轮换">
+                <Input
+                  placeholder="自动获取"
+                  value={reg.captcha?.siteKey ?? ""}
+                  onChange={(e) => setCap("siteKey", e.target.value)}
+                />
+              </Field>
+            </div>
+          )}
+
+          <SectionActions
+            dirty={dirty.reg}
+            busy={busy}
+            onSave={() => saveSection("reg", "人机验证设置已保存")}
+            onReset={() => resetSection("reg")}
+          />
+        </CardBody>
+      </Card>
 
       <Card>
         <CardHeader>
