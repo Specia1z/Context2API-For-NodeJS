@@ -41,3 +41,9 @@ bench/results.json
 .DS_Store
 Thumbs.db
 *.swp
+
+# Python 编译缓存。会在任何 import 时生成，且随解释器版本变化，
+# 提交进来只会制造无意义的 diff。
+__pycache__/
+*.py[cod]
+*$py.class
