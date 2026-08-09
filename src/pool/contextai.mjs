@@ -163,7 +163,15 @@ export class ContextClient {
         timeoutMs: cfg.timeoutMs,
         headless: cfg.headless,
         browserPath: cfg.browserPath,
-        proxy: this.proxyUrl,
+        // Deliberately NOT this.proxyUrl. A Turnstile token is bound to the
+        // site key, not to the IP that solved it (same premise as CapSolver's
+        // ProxyLess task type), so the solve does not need the registration's
+        // egress. Routing it through the pool actively broke browser mode:
+        // Chrome's --proxy-server cannot carry user:pass credentials, so an
+        // authenticated proxy silently swallowed every request including the
+        // Turnstile script itself — the window opened, sat at "正在完成人机
+        // 验证…", and timed out with turnstile === undefined. Measured
+        // 2026-08-09: direct 7.6s ✔ / via pool proxy 30s timeout ✖.
         signal: this.signal,
       });
     } catch (e) {

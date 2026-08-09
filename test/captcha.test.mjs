@@ -415,6 +415,47 @@ test("并发求解必须分配互不冲突的调试端口", async () => {
   for (const p of ports) assert.ok(p > 1024 && p < 65536, `端口越界: ${p}`);
 });
 
+test("浏览器求解不得使用注册代理（Chrome 无法传代理认证）", async () => {
+  clearSiteKeyCache();
+  // Regression: the solve was routed through the registration egress. Chrome's
+  // --proxy-server carries no credentials, so an authenticated pool proxy
+  // swallowed every request including the Turnstile script — window opened,
+  // stuck on "正在完成人机验证…", timed out with turnstile === undefined.
+  // Measured: direct 7.6s ✔ / via pool proxy 30s ✖.
+  // A Turnstile token is bound to the site key, not the solving IP, so the
+  // solve is correct to go direct.
+  const up = await serve((req, res) => {
+    if (req.url === "/runtime-config.js") { res.writeHead(404); return res.end(); }
+    if (req.headers["x-captcha-response"]) return json(res, 200, { user: { id: "u9" } });
+    json(res, 400, MISSING);
+  });
+  const mod = await import("../src/pool/captcha.mjs");
+  try {
+    const c = new ContextClient({
+      baseUrl: up.url, powEnabled: false,
+      proxyUrl: "http://user:pass@10.0.0.1:3129",
+      captcha: { mode: "browser", siteKey: "0xK", headless: false, timeoutMs: 5_000 },
+    });
+    let sawProxy;
+    await withStubbedSolve(mod, (o) => { sawProxy = o.proxy; return "T"; },
+      () => c.signUp("a@b.com", "pw", "n"));
+    assert.ok(!sawProxy, `求解器不应收到代理，实际收到: ${sawProxy}`);
+  } finally {
+    await up.close();
+  }
+});
+
+test("带认证的代理应立即报错，而不是空转到超时", async () => {
+  const { solveWithBrowser } = await import("../src/pool/captcha-browser.mjs");
+  await assert.rejects(
+    () => solveWithBrowser({
+      websiteURL: "https://example.com/x", websiteKey: "0xK",
+      proxy: "http://user:pass@10.0.0.1:3129", timeoutMs: 1_000,
+    }),
+    /不支持带账号密码的代理/,
+  );
+});
+
 /**
  * Swap the solver implementation for the duration of one call, via the seam
  * captcha.mjs exposes for exactly this purpose.

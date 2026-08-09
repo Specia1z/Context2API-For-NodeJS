@@ -166,6 +166,16 @@ export async function solveWithBrowser({
   if (headless) {
     log.warn("无头模式下 Cloudflare 通常拒绝签发 token（实测失败），建议 headless=false");
   }
+  // Chrome's --proxy-server takes no credentials: it answers an authenticated
+  // proxy with an interactive auth prompt nobody is there to fill in, and then
+  // every request — including the Turnstile script — fails. Failing loudly
+  // beats a 2-minute timeout with an empty window.
+  if (proxy && /^[a-z]+:\/\/[^/@]*@/i.test(proxy)) {
+    throw new Error(
+      "浏览器模式不支持带账号密码的代理（Chrome --proxy-server 无法传认证信息）。" +
+      "Turnstile 令牌与出口 IP 无关，无需通过代理求解。",
+    );
+  }
 
   const origin = new URL(websiteURL).origin;
   const target = origin + SOLVER_PATH;
@@ -249,9 +259,29 @@ export async function solveWithBrowser({
     for (;;) {
       if (signal?.aborted) throw new Error("aborted");
       if (Date.now() - t0 > timeoutMs) {
+        // Report what the page actually saw. A bare "timed out" gives nothing
+        // to act on, and this path only fails on someone else's machine.
+        let diag = "";
+        try {
+          const d = await cdp.send("Runtime.evaluate", {
+            expression: `JSON.stringify({
+              api: typeof turnstile,
+              ready: document.readyState,
+              scripts: [...document.scripts].map(s=>s.src).filter(Boolean).length,
+              inner: (document.querySelector('#w')||{}).innerHTML ? 1 : 0,
+              err: window.__err || null
+            })`,
+            returnByValue: true,
+          });
+          diag = d.result?.result?.value || "";
+        } catch { /* page may be gone */ }
+        const hint = diag.includes('"api":"undefined"')
+          ? "；Turnstile 脚本未能加载，通常是本机无法访问 challenges.cloudflare.com（代理/防火墙/DNS）"
+          : "";
         throw new Error(
-          `浏览器求解超时（${Math.round(timeoutMs / 1000)}s）` +
-          (headless ? "；无头模式常被 Cloudflare 拒绝，试试 headless=false" : ""),
+          `浏览器求解超时（${Math.round(timeoutMs / 1000)}s）${hint}` +
+          (headless ? "；无头模式常被 Cloudflare 拒绝，试试 headless=false" : "") +
+          (diag ? ` | 页面状态: ${diag}` : ""),
         );
       }
       const r = await cdp.send("Runtime.evaluate", {
