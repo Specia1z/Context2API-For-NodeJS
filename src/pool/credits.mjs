@@ -90,18 +90,37 @@ export async function refreshOne(deps, account, { signal } = {}) {
     return { credits, outcome };
   };
 
-  // Fast path: reuse the stored cookie — no sign-in, no PoW, no auth 429.
+  // Fast path: reuse the stored cookie — no sign-in, no captcha, no auth 429.
+  //
+  // This is the path that should serve almost every refresh. A sign-in now
+  // costs a captcha solve (~10s, real money in capsolver mode) AND consumes the
+  // account's login allowance, and the upstream limits logins per account: once
+  // tripped it answers a correct password with "401 Invalid email or password",
+  // which then reads as a dead account. So every avoided sign-in is worth real
+  // money and avoids corrupting the account's state.
   if (account.session_cookies) {
     try {
       const credits = await mk(account.session_cookies).checkCredits(account.org_id);
       proxies.report(proxy, true);
       return settle(credits);
     } catch (err) {
-      // Only an expired session justifies falling through to a full sign-in.
-      const expired = err?.status === 401 || err?.status === 403;
+      const body = String(err?.body || err?.message || "");
+      // A 403 "Too many attempts" is the login limiter, NOT an expired session.
+      // Falling through to sign-in there is the worst possible move: the
+      // sign-in is guaranteed to fail, burns a solve, and pushes the account
+      // deeper into the limiter. Treat it as transient and retry next cycle.
+      const rateLimited = /too many attempts|rate.?limit/i.test(body);
+      // 401 means the session cookie is genuinely no longer accepted.
+      const expired = !rateLimited && (err?.status === 401 || err?.status === 403);
       if (!expired) {
-        proxies.report(proxy, false);
-        return { credits: account.credits, outcome: Outcome.TRANSIENT, error: err.message };
+        // Not the proxy's fault when the upstream is rate-limiting the
+        // account — blaming the egress would cool down a working proxy.
+        proxies.report(proxy, rateLimited);
+        return {
+          credits: account.credits,
+          outcome: Outcome.TRANSIENT,
+          error: rateLimited ? `登录限流，稍后重试: ${err.message}` : err.message,
+        };
       }
     }
   }
@@ -120,8 +139,15 @@ export async function refreshOne(deps, account, { signal } = {}) {
   } catch (err) {
     proxies.report(proxy, false);
     if (isAccountDead(err)) {
-      store.setStatus(account.id, Status.DISABLED, err.message.slice(0, 500));
-      return { credits: account.credits, outcome: Outcome.DISABLED, error: err.message };
+      // Delete rather than mark disabled. A dead row is not merely unusable —
+      // it keeps getting picked up by every subsequent refresh, and each of
+      // those attempts costs a sign-in, which costs a captcha solve. Removing
+      // it is the only state that actually stops the spend.
+      store.deleteAccount(account.id);
+      log.warn("账号已失效，删除", {
+        id: account.id, email: account.email, err: err.message.slice(0, 160),
+      });
+      return { credits: account.credits, outcome: Outcome.DISABLED, deleted: true, error: err.message };
     }
     // Unknown failure → status UNCHANGED. This is the invariant.
     return { credits: account.credits, outcome: Outcome.TRANSIENT, error: err.message };
@@ -175,9 +201,9 @@ export async function reportBadKey(deps, ctxKey, reason = "") {
   if (!account) return { updated: false, note: "no account owns that key" };
 
   if (/401|invalid|unauthorized/i.test(reason)) {
-    store.setStatus(account.id, Status.DISABLED, `relay 上报: ${reason}`.slice(0, 500));
-    log.warn("按 relay 上报停用账号", { id: account.id, reason });
-    return { updated: true, outcome: Outcome.DISABLED };
+    store.deleteAccount(account.id);
+    log.warn("按 relay 上报删除账号", { id: account.id, email: account.email, reason });
+    return { updated: true, outcome: Outcome.DISABLED, deleted: true };
   }
 
   // 402 is authoritative and terminal: the upstream itself refused the request

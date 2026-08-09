@@ -457,3 +457,72 @@ describe("无效账号清理", () => {
     assert.equal(s.listAccounts(Status.EXHAUSTED).length, 1);
   });
 });
+
+describe("失效账号删除与 cookie 优先", () => {
+  test("relay 上报 401 直接删除账号", async () => {
+    const { reportBadKey } = await import("../src/pool/credits.mjs");
+    const { s, a } = seeded();
+    const deps = { store: s, proxies: { next: () => ({}), report() {} }, config: { minUsableCredits: 1 } };
+    const r = await reportBadKey(deps, a.ctx_key, "401 unauthorized");
+    assert.equal(r.deleted, true);
+    assert.equal(s.getAccount(a.id), null, "401 的账号应被删除而非仅标记停用");
+  });
+
+  test("cookie 可用时不发起登录（登录要消耗人机验证与登录配额）", async () => {
+    const { refreshOne } = await import("../src/pool/credits.mjs");
+    const { s, a } = seeded();
+    s.updateAccount({ ...a, session_cookies: "session_token=abc", org_id: "org1" });
+
+    let signIns = 0;
+    const { ContextClient } = await import("../src/pool/contextai.mjs");
+    const origIn = ContextClient.prototype.signIn;
+    const origCr = ContextClient.prototype.checkCredits;
+    ContextClient.prototype.signIn = function (...x) { signIns++; return origIn.apply(this, x); };
+    ContextClient.prototype.checkCredits = async () => 450;
+    try {
+      const deps = {
+        store: s,
+        proxies: { next: () => ({ proxy: null, dispatcher: null, label: "d" }), report() {} },
+        config: { minUsableCredits: 1 },
+      };
+      const r = await refreshOne(deps, s.getAccount(a.id));
+      assert.equal(r.credits, 450);
+      assert.equal(signIns, 0, "cookie 有效时不得登录");
+    } finally {
+      ContextClient.prototype.signIn = origIn;
+      ContextClient.prototype.checkCredits = origCr;
+    }
+  });
+
+  test("403 登录限流视为暂时性失败，不回落登录、不删账号", async () => {
+    // The limiter answers "Too many attempts"; signing in there is guaranteed
+    // to fail, burns a captcha solve, and pushes the account further into the
+    // limit. Worse, the resulting 401 would read as a dead account.
+    const { refreshOne } = await import("../src/pool/credits.mjs");
+    const { s, a } = seeded();
+    s.updateAccount({ ...a, session_cookies: "session_token=abc", org_id: "org1" });
+
+    let signIns = 0;
+    const { ContextClient, ApiError } = await import("../src/pool/contextai.mjs");
+    const origIn = ContextClient.prototype.signIn;
+    const origCr = ContextClient.prototype.checkCredits;
+    ContextClient.prototype.signIn = function (...x) { signIns++; return origIn.apply(this, x); };
+    ContextClient.prototype.checkCredits = async () => {
+      throw new ApiError("credits", 403, '{"message":"Too many attempts. Please try again later."}');
+    };
+    try {
+      const deps = {
+        store: s,
+        proxies: { next: () => ({ proxy: null, dispatcher: null, label: "d" }), report() {} },
+        config: { minUsableCredits: 1 },
+      };
+      const r = await refreshOne(deps, s.getAccount(a.id));
+      assert.equal(r.outcome, "transient", "限流应判为暂时性失败");
+      assert.equal(signIns, 0, "限流时不得回落登录");
+      assert.ok(s.getAccount(a.id), "限流不得删除账号");
+    } finally {
+      ContextClient.prototype.signIn = origIn;
+      ContextClient.prototype.checkCredits = origCr;
+    }
+  });
+});

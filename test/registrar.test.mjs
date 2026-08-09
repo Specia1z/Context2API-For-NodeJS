@@ -255,12 +255,17 @@ describe("credit reconciliation", () => {
     store.close();
   });
 
-  test("rejected credentials disable the account", async () => {
+  test("rejected credentials delete the account", async () => {
+    // Deleted, not marked disabled. A disabled row keeps being picked up by
+    // every later refresh, and each attempt costs a sign-in — which now costs
+    // a captcha solve. Removal is the only state that stops the spend.
     handler = (req, res) => res.json(401, { e: "INVALID_USERNAME_OR_PASSWORD" });
     const store = new Store(":memory:");
     const a = seed(store, "d@x", Status.ACTIVE, ""); // no cookie → sign-in path
-    assert.equal((await refreshOne(makeDeps(store), a)).outcome, Outcome.DISABLED);
-    assert.equal(store.getAccount(a.id).status, Status.DISABLED);
+    const r = await refreshOne(makeDeps(store), a);
+    assert.equal(r.outcome, Outcome.DISABLED);
+    assert.equal(r.deleted, true);
+    assert.equal(store.getAccount(a.id), null, "失效账号应被删除");
     store.close();
   });
 
