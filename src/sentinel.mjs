@@ -32,7 +32,7 @@ import {
   ALERT_WEBHOOK_CONFIGURED,
   ALERT_WEBHOOK_TYPE,
 } from "./config.mjs";
-import { gatewaysSnapshot, maskKey, isUpstreamQuotaError } from "./gateway.mjs";
+import { gatewaysSnapshot, maskKey, isUpstreamQuotaError, resetCreditEstimates } from "./gateway.mjs";
 import { extractUpstreamError } from "./util.mjs";
 import { sendAlert } from "./mailer.mjs";
 
@@ -170,6 +170,14 @@ function onRecovered(key) {
       `中断时长: 约 ${mins} 分钟`,
     ].join("\n")
   ).catch(() => {});
+  // Local credit estimates are unreliable after an outage: recordUsage keeps
+  // subtracting for requests that never actually succeeded upstream, so by the
+  // time we recover every key can read as drained. Clearing them makes the next
+  // pool refresh reseed from the authoritative balance instead of leaving the
+  // router convinced the pool is empty.
+  const cleared = resetCreditEstimates();
+  if (cleared) console.log(`[sentinel] 已重置 ${cleared} 个 key 的本地积分估算，等待号池刷新重新播种`);
+
   _state = "healthy";
   _since = 0;
   stopProbing();

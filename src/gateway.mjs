@@ -248,13 +248,57 @@ export function setKeyCredits(key, credits) {
   if (key && typeof credits === "number") keyCredits.set(key, credits);
 }
 
-// setKeyCreditsFromPool reconciles our live estimate with the pool's value.
-// The pool's own refresh timer can lag (default 30min), so a raw overwrite
-// would bounce credits back UP over our per-request decrements; keep the
-// pessimistic min — draining a key slightly early is the cheap failure mode.
+/**
+ * Reconcile the live estimate with the pool's authoritative value.
+ *
+ * The pool's number comes from the upstream's own `checkAccess`, so it is the
+ * truth; the local number is only an extrapolation from per-request price
+ * estimates between refreshes. The rule used to be `min(local, pool)` to stop a
+ * lagging refresh (default 30 min) from bouncing the estimate back up over
+ * decrements we had already applied.
+ *
+ * That made the estimate a one-way ratchet: recordUsage only subtracts, and the
+ * refresh could only subtract further. Any drift — a topped-up account, or a
+ * spell where requests failed upstream while we kept charging local estimates —
+ * decayed every key toward 0 with no way back. Routing then treats the whole
+ * pool as drained while the pool DB still reports dozens of funded accounts.
+ * That is exactly what happened after the 2026-08-09 account-level 402: the
+ * relay went quiet for hours with healthy accounts sitting unused.
+ *
+ * Now the pool value wins when it is meaningfully higher, which is the only
+ * shape real drift takes (a refill, or an over-charged local estimate). Small
+ * upward differences are still ignored so a stale refresh cannot un-spend
+ * requests the local counter has legitimately recorded since.
+ */
+const CREDIT_REFILL_RATIO = 1.2;
+
 function setKeyCreditsFromPool(key, poolCredits) {
   const local = keyCredits.get(key);
-  keyCredits.set(key, local === undefined ? poolCredits : Math.min(local, poolCredits));
+  if (local === undefined) {
+    keyCredits.set(key, poolCredits);
+    return;
+  }
+  // Pool reports clearly more than we think we have → trust it and resync.
+  // The `local <= 0` case matters most: a zeroed estimate can never climb out
+  // on its own, and every key reaching 0 is what silently parks the pool.
+  if (poolCredits > local * CREDIT_REFILL_RATIO || (local <= 0 && poolCredits > 0)) {
+    keyCredits.set(key, poolCredits);
+    return;
+  }
+  keyCredits.set(key, Math.min(local, poolCredits));
+}
+
+/**
+ * Drop all local credit estimates so the next pool refresh reseeds them.
+ *
+ * Used when the upstream recovers from an account-level outage: during the
+ * outage recordUsage keeps charging estimates for requests that never
+ * succeeded, so the numbers on the other side are not trustworthy.
+ */
+export function resetCreditEstimates() {
+  const n = keyCredits.size;
+  keyCredits.clear();
+  return n;
 }
 
 /** maskedKey → rounded credit estimate, for /v1/usage and /health. */
@@ -654,9 +698,29 @@ export function isTransientError(status, code, message) {
  * the pool. entry is { gw, key, keyIndex }. The last error is rethrown if every
  * key fails.
  */
+/**
+ * Error surfaced when every key is cooling down.
+ *
+ * Without this the router still hands out a key it already knows is unusable
+ * (nextEntry falls through to "return the next in line anyway"), so each
+ * request pays a full upstream round-trip before failing. Under a pool-wide
+ * outage that turns every request into a multi-second hang instead of an
+ * immediate, accurate error.
+ */
+function allKeysCoolingError() {
+  const e = new Error(
+    "所有上游 key 均在冷却中（额度耗尽或鉴权失败），请等待冷却结束或补充账号",
+  );
+  e.status = 503;
+  e.code = "all_keys_cooling";
+  return e;
+}
+
 export async function runWithFailover(fn, sessionId, routeOpts) {
   // Only fail over across keys that aren't already cooling down, and never probe
   // more than MAX_FAILOVER_ATTEMPTS keys in one request (cold-start protection).
+  // Fail fast rather than probe a key already known to be cooling.
+  if (availableCount() === 0 && gateways.length > 0) throw allKeysCoolingError();
   const attempts = Math.max(1, Math.min(availableCount(), MAX_FAILOVER_ATTEMPTS));
   let lastErr;
   let transientLeft = 2; // extra re-attempts for transient hiccups (cold first msg)
@@ -697,6 +761,8 @@ export async function runWithFailover(fn, sessionId, routeOpts) {
  * recovered — it's surfaced by the handler's own SSE error path.
  */
 export async function streamWithFailover(res, fn, sessionId, routeOpts) {
+  // Fail fast rather than probe a key already known to be cooling.
+  if (availableCount() === 0 && gateways.length > 0) throw allKeysCoolingError();
   const attempts = Math.max(1, Math.min(availableCount(), MAX_FAILOVER_ATTEMPTS));
   let lastErr;
   let transientLeft = 2;
