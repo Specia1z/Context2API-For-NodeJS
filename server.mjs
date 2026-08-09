@@ -25,6 +25,7 @@
  */
 
 import "dotenv/config";
+import os from "node:os";
 // Must run before the AI SDK issues its first upstream request: it builds its
 // own fetch internally, so a tuned connection pool can only be attached
 // globally. Node's default is UNBOUNDED, which measured 55% lower throughput
@@ -193,23 +194,46 @@ if (ENABLE_UPSTREAM_SENTINEL) {
   maybeRunStartupQuotaCheck(keyBackend() ? "waiting for pool keys" : "static keys");
 }
 
+/** Wrap an IPv6 literal in brackets, as a URL requires. */
+function urlHost(addr) {
+  return addr.includes(":") ? `[${addr}]` : addr;
+}
+
 /**
- * Render a host for display in a URL.
+ * Addresses the operator can actually open, for a wildcard bind.
  *
- * Two problems with printing HOST verbatim:
- *   · An IPv6 literal must be bracketed in a URL, so "::" produced the
- *     unusable "http://:::8000".
- *   · Wildcard binds ("0.0.0.0" / "::") are not addresses you can open. Showing
- *     localhost is what the operator can actually click, with the real bind
- *     reported separately.
+ * "0.0.0.0" and "::" are not reachable addresses — printing them verbatim gave
+ * the unusable "http://:::8000". Substituting "localhost" fixed the syntax but
+ * was worse in practice: on a remote server localhost is the one address that
+ * does NOT reach the box from outside, so the banner told the operator nothing.
+ *
+ * Enumerating the real interfaces is what makes the banner useful on a server.
+ * Link-local (fe80::) addresses are dropped: they need a zone index to dial and
+ * would only add noise. Loopback is appended last as the local-testing case.
  */
-function displayHost(host) {
-  if (host === "0.0.0.0" || host === "::" || !host) return "localhost";
-  return host.includes(":") ? `[${host}]` : host;
+function reachableAddresses(host) {
+  if (host && host !== "0.0.0.0" && host !== "::") return [urlHost(host)];
+
+  const wantsV6 = host === "::" || !host;
+  const out = [];
+  for (const addrs of Object.values(os.networkInterfaces())) {
+    for (const a of addrs ?? []) {
+      if (a.internal) continue;
+      const v6 = a.family === "IPv6" || a.family === 6;
+      if (v6 && !wantsV6) continue;           // 0.0.0.0 cannot serve IPv6
+      if (v6 && a.address.startsWith("fe80")) continue; // link-local
+      out.push(urlHost(a.address));
+    }
+  }
+  out.push("localhost");
+  return out;
 }
 
 app.listen(PORT, HOST, () => {
-  const shown = `${displayHost(HOST)}:${PORT}`;
+  const addrs = reachableAddresses(HOST);
+  // The first entry is the primary link; the rest are listed under it so a
+  // multi-homed server does not hide the address the operator actually uses.
+  const shown = `${addrs[0]}:${PORT}`;
   const wildcard = HOST === "0.0.0.0" || HOST === "::" || !HOST;
   // 0.0.0.0 accepts IPv4 ONLY. A client reaching the box over IPv6 gets a
   // connection refused with no hint why, so the bind family is stated outright.
@@ -223,6 +247,13 @@ app.listen(PORT, HOST, () => {
   console.log("=".repeat(60));
   console.log(`  Listening:           http://${shown}`);
   console.log(`  Bind:                ${HOST || "::"}  (${family}${wildcard ? " · 所有网卡" : ""})`);
+  // One line per address, capped: this machine enumerates nine, and joining
+  // them produced a 400-character line that pushed everything else off screen.
+  const extra = addrs.slice(1, 4);
+  for (const a of extra) console.log(`                       http://${a}:${PORT}`);
+  if (addrs.length > 4) {
+    console.log(`                       …另有 ${addrs.length - 4} 个地址`);
+  }
   console.log(`  Health:              http://${shown}/health`);
   console.log(`  Admin:               http://${shown}/admin`);
   console.log(`  Gateway:             ${CONTEXT_GATEWAY_URL}`);
