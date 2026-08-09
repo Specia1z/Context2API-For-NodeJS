@@ -117,6 +117,8 @@ export class ContextClient {
     // retry loop is inside this class — spacing only the first attempt let a
     // 429 burst re-trip the limiter indefinitely.
     beforeAttempt = null,
+    /** Optional (event, detail) sink for live progress, e.g. captcha solving. */
+    onEvent = null,
   } = {}) {
     this.base = baseUrl.replace(/\/+$/, "");
     this.headers = baseHeaders(this.base);
@@ -130,6 +132,7 @@ export class ContextClient {
     this.captcha = captcha;
     this.proxyUrl = proxyUrl;
     this.beforeAttempt = beforeAttempt;
+    this.onEvent = onEvent;
   }
 
   /**
@@ -154,8 +157,13 @@ export class ContextClient {
     const siteKey = (await fetchSiteKey(this.base, { dispatcher: this.dispatcher }))
       ?? cfg.siteKey;
     log.debug("求解 Turnstile 挑战", { step, mode });
+    // Surface it to the live log: solving takes ~10s and, before this, the
+    // whole pause was invisible — a run waiting on the captcha looked
+    // indistinguishable from one that had simply hung.
+    this.onEvent?.("captcha", { mode, step });
+    const solveStart = Date.now();
     try {
-      return await solveCaptcha({
+      const token = await solveCaptcha({
         mode,
         apiKey: cfg.apiKey,
         websiteURL: `${this.base}/sign-up`,
@@ -174,6 +182,8 @@ export class ContextClient {
         // 2026-08-09: direct 7.6s ✔ / via pool proxy 30s timeout ✖.
         signal: this.signal,
       });
+      this.onEvent?.("captcha-ok", { ms: Date.now() - solveStart });
+      return token;
     } catch (e) {
       if (e instanceof CaptchaError) throw new ApiError(step, 400, `人机验证失败: ${e.message}`);
       throw e;

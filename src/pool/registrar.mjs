@@ -43,6 +43,44 @@ export const CREDITS_PER_USD = 200;
 /** Minimum spacing between launches, to smooth a burst into a stream. */
 const LAUNCH_SPACING_MS = 400;
 
+/**
+ * Human labels for the pipeline steps, shown in the live log.
+ *
+ * Ordered as they occur. Emojis are load-bearing here: the Register page
+ * classifies a line by its leading sentinel, so these must not collide with
+ * the ✅ / ❌ / ⛔ / ⚠ used for outcomes.
+ */
+const STEP_LABEL = {
+  mailbox: "📮 申请邮箱",
+  egress: "🌐 分配出口",
+  "sign-up": "📝 注册账号",
+  captcha: "🛡 人机验证",
+  "captcha-ok": "🛡 验证通过",
+  otp: "📬 等待验证码",
+  verify: "✉ 验证邮箱",
+  "sign-in": "🔑 登录",
+  bootstrap: "🏗 初始化工作区",
+  "create-key": "🗝 创建 API Key",
+  credits: "💰 查询积分",
+  done: "🎉 完成",
+};
+
+/** Render the interesting part of a step's detail payload, if any. */
+function stepDetail(step, detail) {
+  if (!detail) return "";
+  if (step === "egress") return detail.via ? `(${detail.via})` : "";
+  if (step === "mailbox") return detail.address ? `${detail.address}` : "";
+  if (step === "done") {
+    const bits = [];
+    if (detail.email) bits.push(detail.email);
+    if (detail.credits !== undefined) bits.push(`${detail.credits} 积分`);
+    return bits.join(" · ");
+  }
+  if (step === "captcha") return detail.mode ? `(${detail.mode})` : "";
+  if (step === "captcha-ok") return detail.ms ? `${(detail.ms / 1000).toFixed(1)}s` : "";
+  return "";
+}
+
 /** Errors that must not be retried — retrying cannot possibly help. */
 class FatalError extends Error {
   constructor(message) {
@@ -74,7 +112,6 @@ export async function registerOne(deps, { onStep = () => {}, signal } = {}) {
   };
 
   // 1. Mailbox first: if this fails there is nothing to persist yet.
-  step("mailbox");
   let mailbox;
   try {
     mailbox = await mail.createMailbox(randomLocalPart());
@@ -83,6 +120,9 @@ export async function registerOne(deps, { onStep = () => {}, signal } = {}) {
     // fatal so the batch stops instead of burning through the whole run.
     throw new FatalError(`创建邮箱失败: ${err.message}`);
   }
+  // Emitted after the call, not before: knowing WHICH mailbox a stuck
+  // registration is waiting on is the whole value of the line.
+  step("mailbox", { address: mailbox.address });
 
   // 2. Persist immediately, so a crash after this point is still visible.
   const password = config.accountPassword || randomPassword();
@@ -106,6 +146,9 @@ export async function registerOne(deps, { onStep = () => {}, signal } = {}) {
     // Browser-mode solving needs the proxy as a URL for --proxy-server; the
     // dispatcher above is undici-only and Chrome can't use it.
     proxyUrl: proxy?.url ?? "",
+    // Lets slow sub-steps (captcha solving) show up in the live log instead of
+    // looking like a hang.
+    onEvent: (ev, detail) => step(ev, detail),
     signal,
     // Injectable so the whole pipeline can run against a mock upstream. Without
     // this the only way to exercise registration is to spend real credits.
@@ -206,7 +249,15 @@ export async function registerBatch(deps, count, {
           await spaceLaunch();
           return registerOne(deps, {
             signal,
-            onStep: (step, detail) => onProgress({ index, label, status: "running", step, ...detail }),
+            onStep: (step, detail) => {
+              onProgress({ index, label, status: "running", step, ...detail });
+              // Also surface each step as a log line. Progress events only
+              // move the bar, so without this the whole middle of a
+              // registration is invisible — a run that stalls on, say, the
+              // captcha looks identical to one stalled on the mailbox.
+              const d = stepDetail(step, detail);
+              onLog(`${label} ${STEP_LABEL[step] ?? step}${d ? " " + d : ""}`);
+            },
           });
         },
         {
