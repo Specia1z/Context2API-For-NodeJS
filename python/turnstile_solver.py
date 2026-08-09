@@ -46,6 +46,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Any, Optional
@@ -64,10 +65,46 @@ BROWSER_CANDIDATES = [
     r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
     r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
     "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
     "/usr/bin/chromium",
     "/usr/bin/chromium-browser",
+    "/snap/bin/chromium",
+    "/usr/lib/chromium/chromium",
+    "/usr/lib/chromium-browser/chromium-browser",
+    "/opt/google/chrome/chrome",
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
 ]
+
+# Flags needed on Linux servers and in containers.
+#
+# --no-sandbox: Chrome's sandbox needs privileges that a container (or running
+#   as root) does not have, and without this it exits immediately. Safe here
+#   because the only page we ever load is our own widget shell.
+# --disable-dev-shm-usage: Docker defaults /dev/shm to 64MB; Chrome uses it for
+#   shared memory and crashes partway through rendering. This moves that to
+#   /tmp instead, which is the standard workaround.
+# The rest trims background work that a solver never needs.
+LINUX_SERVER_FLAGS = [
+    "--no-sandbox",
+    "--disable-setuid-sandbox",
+    "--disable-dev-shm-usage",
+    "--disable-extensions",
+    "--disable-background-networking",
+    "--disable-sync",
+    "--metrics-recording-only",
+    "--mute-audio",
+]
+
+
+def _platform_flags() -> list[str]:
+    """Extra flags for the current OS.
+
+    Applied on Linux only: --no-sandbox on Windows/macOS buys nothing and
+    weakens the browser for no reason.
+    """
+    if sys.platform.startswith("linux"):
+        return list(LINUX_SERVER_FLAGS)
+    return []
 
 # Fallback only. The real UA is probed at launch; a pinned version drifts behind
 # the installed browser and a UA that disagrees with the binary is its own tell.
@@ -87,7 +124,14 @@ def find_browser(explicit: str = "") -> Optional[str]:
     for p in BROWSER_CANDIDATES:
         if os.path.exists(p):
             return p
-    return shutil.which("google-chrome") or shutil.which("chromium")
+    # PATH fallback: distro packages and snap installs are not always at the
+    # paths above.
+    for name in ("google-chrome", "google-chrome-stable", "chromium",
+                 "chromium-browser", "chrome"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
 
 
 def _free_port() -> int:
@@ -189,7 +233,7 @@ async def _headless_ua(exe: str, *, timeout: float = 20.0) -> str:
     proc = subprocess.Popen(
         [exe, "--headless=new", f"--remote-debugging-port={port}",
          f"--user-data-dir={profile}", "--no-first-run",
-         "--no-default-browser-check", "about:blank"],
+         "--no-default-browser-check", *_platform_flags(), "about:blank"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
     try:
@@ -280,7 +324,10 @@ class CaptchaSession:
             f"--remote-debugging-port={port}",
             f"--user-data-dir={self._profile}",
             "--no-first-run", "--no-default-browser-check",
-            "--window-size=420,300", "about:blank",
+            "--window-size=420,300",
+            # Sandbox / shm workarounds on Linux; empty elsewhere.
+            *_platform_flags(),
+            "about:blank",
         ]
         self._proc = subprocess.Popen(
             args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL

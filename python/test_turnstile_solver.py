@@ -202,6 +202,35 @@ class TestSolver(unittest.TestCase):
         self.assertIsNotNone(msg, "本应抛出 CaptchaError")
         self.assertIn("400020", msg)
 
+    def test_no_external_requests(self):
+        """The mock must not reach Cloudflare, and must not register anything.
+
+        Asserted rather than assumed: the stand-in script is delivered through
+        CDP interception, so a regression that stopped intercepting would
+        silently start hitting the real Cloudflare — and burning real solves —
+        while every other test still passed.
+        """
+        async def go():
+            s = session()
+            try:
+                await s.open()
+                await s._cdp.send("Network.enable")
+                await s.solve()
+                await asyncio.sleep(0.4)
+                urls = [
+                    ev["params"]["request"]["url"]
+                    for ev in s._cdp.events
+                    if ev.get("method") == "Network.requestWillBeSent"
+                ]
+                return [u for u in urls if not u.startswith("data:")]
+            finally:
+                await s.close()
+
+        urls = run(go())
+        for u in urls:
+            self.assertNotIn("challenges.cloudflare.com", u, f"访问了真实 Cloudflare: {u}")
+            self.assertNotIn("/api/auth/", u, f"发起了注册/登录请求: {u}")
+
     def test_context_manager_closes(self):
         async def go():
             async with session() as s:

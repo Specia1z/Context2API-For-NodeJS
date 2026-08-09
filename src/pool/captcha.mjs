@@ -24,7 +24,15 @@ import { createLogger } from "../core/logger.mjs";
 
 const log = createLogger("pool.captcha");
 
-const API_BASE = "https://api.capsolver.com";
+/**
+ * Solving service endpoint.
+ *
+ * Overridable so a self-hosted solver can be used instead of CapSolver's
+ * hosted API. python/solver_service.py implements the same three endpoints, so
+ * pointing this at it needs no other change.
+ */
+const API_BASE = (process.env.CAPSOLVER_BASE || "https://api.capsolver.com")
+  .replace(/\/+$/, "");
 
 /** CapSolver quotes 1-20s; past that the task is almost certainly stuck. */
 const DEFAULT_TIMEOUT_MS = 120_000;
