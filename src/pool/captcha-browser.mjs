@@ -35,18 +35,6 @@ const log = createLogger("pool.captcha.browser");
 /** Path on the target origin we hijack. Must not collide with a real route. */
 const SOLVER_PATH = "/__captcha_solver";
 
-/**
- * UA used in headless mode.
- *
- * The only thing standing between headless and a working solve: the default
- * headless UA says "HeadlessChrome/…", which Cloudflare refuses outright.
- * Keep the major version roughly current — a UA claiming an ancient Chrome is
- * its own kind of signal.
- */
-const HEADLESS_UA =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-  "(KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36";
-
 const CHROME_CANDIDATES = [
   "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
   "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
@@ -147,6 +135,59 @@ async function connect(wsUrl) {
 export const __freePortForTest = freePort;
 
 /**
+ * The UA to run headless under, with "HeadlessChrome" stripped.
+ *
+ * Derived from the installed browser instead of a pinned string: a hardcoded
+ * "Chrome/151" keeps working while the real browser moves to 155, and a UA
+ * that disagrees with the binary is exactly the mismatch anti-bot checks look
+ * for.
+ *
+ * Obtained by launching once against /json/version — `chrome --version` writes
+ * nothing usable to stdout on Windows. That costs ~2s, so the answer is cached
+ * per executable for the process lifetime; a browser upgrade mid-run is not
+ * worth re-probing for.
+ */
+const uaCache = new Map();
+
+async function headlessUa(exe) {
+  if (uaCache.has(exe)) return uaCache.get(exe);
+
+  const fallback =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+    "(KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36";
+
+  const probePort = await freePort();
+  const probeProfile = mkdtempSync(join(tmpdir(), "ctx-ua-"));
+  const child = spawn(exe, [
+    "--headless=new", `--remote-debugging-port=${probePort}`,
+    `--user-data-dir=${probeProfile}`, "--no-first-run",
+    "--no-default-browser-check", "about:blank",
+  ], { stdio: "ignore" });
+
+  try {
+    for (let i = 0; i < 40; i++) {
+      try {
+        const v = await (await fetch(`http://127.0.0.1:${probePort}/json/version`)).json();
+        const ua = String(v["User-Agent"] || "").replace(/HeadlessChrome/g, "Chrome");
+        if (ua) {
+          uaCache.set(exe, ua);
+          log.debug("已探测浏览器 UA", { ua });
+          return ua;
+        }
+        break;
+      } catch { await sleep(250); }
+    }
+  } finally {
+    try { child.kill(); } catch { /* already gone */ }
+    try { rmSync(probeProfile, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+
+  log.warn("无法探测浏览器 UA，使用兜底值", { fallback });
+  uaCache.set(exe, fallback);
+  return fallback;
+}
+
+/**
  * Launch a browser, render the real Turnstile widget, return its token.
  *
  * @param {object} o
@@ -194,12 +235,18 @@ export async function solveWithBrowser({
   const profile = mkdtempSync(join(tmpdir(), "ctx-captcha-"));
 
   const args = [
-    // Headless works, but ONLY with the UA override below. Ablation over 3
-    // trials each: bare --headless=new 0/3, +AutomationControlled 0/3,
-    // +user-agent 3/3. Headless Chrome advertises "HeadlessChrome/151.0.0.0",
-    // and Cloudflare declines to issue a token to it; nothing else about
-    // headless bothers it.
-    ...(headless ? ["--headless=new", "--disable-gpu", `--user-agent=${HEADLESS_UA}`] : []),
+    // The UA must be set as a LAUNCH FLAG, not via CDP.
+    //
+    // Network.setUserAgentOverride does change navigator.userAgent and the
+    // outgoing UA header — verified both — yet Turnstile still refused to
+    // issue a token (0/6, versus 6/6 with the flag). Cloudflare is evidently
+    // reading something the post-launch override does not reach, most likely
+    // the Sec-CH-UA client hints, which Chrome derives at startup.
+    //
+    // So the version has to come from somewhere at launch time; see
+    // headlessUa(), which probes the installed browser once and caches it
+    // rather than pinning a number that goes stale.
+    ...(headless ? ["--headless=new", "--disable-gpu", `--user-agent=${await headlessUa(exe)}`] : []),
     `--remote-debugging-port=${debugPort}`,
     `--user-data-dir=${profile}`,
     "--no-first-run",
@@ -243,6 +290,7 @@ export async function solveWithBrowser({
     cdp = await connect(page.webSocketDebuggerUrl);
     await cdp.send("Page.enable");
     await cdp.send("Runtime.enable");
+
     // Intercept only our synthetic path — everything else (including the
     // Turnstile script itself) loads normally.
     await cdp.send("Fetch.enable", {
