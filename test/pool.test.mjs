@@ -329,3 +329,50 @@ describe("proxy pool", () => {
     s.close();
   });
 });
+
+describe("reportBadKey 复查开销", () => {
+  /**
+   * A 402 from the relay triggers a re-probe, and that re-probe signs in —
+   * which now costs a captcha solve (~10s, real money in capsolver mode).
+   *
+   * For an account already written off, that solve buys nothing, and it is not
+   * a one-off: the relay releases the key when its cooldown lapses, picks it
+   * again, gets another 402, and reports again. Before this guard a dead
+   * account burned a solve every cooldown period indefinitely.
+   */
+  test("已停用账号不再复查，避免重复求解人机验证", async () => {
+    const { reportBadKey } = await import("../src/pool/credits.mjs");
+    const { s, a: acct } = seeded();
+    s.setStatus(acct.id, Status.DISABLED, "先前已判定失效");
+
+    let signIns = 0;
+    const deps = {
+      store: s,
+      // A real re-probe would go through these; touching either means the
+      // guard failed to short-circuit.
+      proxies: { next: () => { signIns++; return { proxy: null, dispatcher: null, label: "x" }; }, report() {} },
+      config: { minUsableCredits: 1 },
+    };
+
+    const r = await reportBadKey(deps, acct.ctx_key, "402 credits_exhausted");
+    assert.equal(r.skipped, true);
+    assert.equal(r.outcome, Status.DISABLED);
+    assert.equal(r.updated, false, "已停用账号不应再产生状态变更");
+    assert.equal(signIns, 0, "不得发起任何登录（每次登录都要求解人机验证）");
+  });
+
+  test("活跃账号仍然复查——不能因为省事就信任 relay 的单次失败", async () => {
+    const { reportBadKey } = await import("../src/pool/credits.mjs");
+    const { s, a: acct } = seeded();
+    assert.equal(acct.status, Status.ACTIVE);
+
+    let probed = false;
+    const deps = {
+      store: s,
+      proxies: { next: () => { probed = true; return { proxy: null, dispatcher: null, label: "x" }; }, report() {} },
+      config: { minUsableCredits: 1 },
+    };
+    await reportBadKey(deps, acct.ctx_key, "402 credits_exhausted").catch(() => {});
+    assert.ok(probed, "活跃账号必须实际复查余额，而不是直接采信上报");
+  });
+});

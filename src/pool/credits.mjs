@@ -180,6 +180,16 @@ export async function reportBadKey(deps, ctxKey, reason = "") {
     return { updated: true, outcome: Outcome.DISABLED };
   }
 
+  // Already written off — re-probing buys nothing and is not free. Each
+  // recheck signs in, which now costs a captcha solve (~10s, and real money in
+  // capsolver mode). Worse, it repeats: the relay releases the key after its
+  // cooldown, picks it again, gets another 402, and reports again — so a dead
+  // account burns a solve every cooldown period, forever.
+  if (account.status === Status.DISABLED) {
+    log.debug("跳过复查：账号已停用", { id: account.id, reason });
+    return { updated: false, outcome: Outcome.DISABLED, credits: account.credits, skipped: true };
+  }
+
   const r = await refreshOne(deps, account);
   log.info("relay 上报后复查", { id: account.id, reason, outcome: r.outcome, credits: r.credits });
   return { updated: r.outcome !== Outcome.TRANSIENT, ...r };
