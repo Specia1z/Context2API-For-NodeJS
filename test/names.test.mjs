@@ -92,3 +92,41 @@ describe("邮箱前缀生成", () => {
     assert.equal(s.localPartTaken("jane.smith0714"), false);
   });
 });
+
+describe("显示名与邮箱一致性", () => {
+  test("显示名必须与邮箱前缀同源", async () => {
+    // `kimberlyroberts0920` with a display name of `user_63dbcd` is a
+    // contradiction no real signup produces — and it was the most mechanical
+    // string we sent, undoing what the human-looking address achieved.
+    const { humanIdentity } = await import("../src/pool/names.mjs");
+    for (let i = 0; i < 200; i++) {
+      const id = humanIdentity();
+      const lp = id.localPart.toLowerCase();
+      const f = id.first.toLowerCase();
+      const l = id.last.toLowerCase();
+      // The address uses either the full name or its initial, depending on style.
+      assert.ok(lp.includes(f) || lp.startsWith(f[0]), `名不同源: ${lp} / ${f}`);
+      assert.ok(lp.includes(l) || lp.includes(l[0]), `姓不同源: ${lp} / ${l}`);
+      assert.ok(id.fullName.length > 0);
+      assert.doesNotMatch(id.fullName, /user_|^[0-9a-f]{6}$/, "显示名不得是机械格式");
+    }
+  });
+
+  test("显示名形态多样——统一的 First Last 本身就是特征", async () => {
+    const { humanIdentity } = await import("../src/pool/names.mjs");
+    const shapes = new Set();
+    for (let i = 0; i < 300; i++) {
+      const n = humanIdentity().fullName;
+      if (/^[a-z]+$/.test(n)) shapes.add("lower");
+      else if (/^[A-Z][a-z]+$/.test(n)) shapes.add("firstOnly");
+      else if (/[A-Z]\.$/.test(n)) shapes.add("firstInitial");
+      else shapes.add("full");
+    }
+    assert.ok(shapes.size >= 3, `形态过于单一: ${[...shapes].join(",")}`);
+  });
+
+  test("humanLocalPart 仍可用（向后兼容）", async () => {
+    const { humanLocalPart } = await import("../src/pool/names.mjs");
+    assert.match(humanLocalPart(), /^[a-z0-9][a-z0-9._-]*$/);
+  });
+});

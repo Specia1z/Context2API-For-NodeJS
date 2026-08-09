@@ -16,6 +16,7 @@
  * a Chinese-pinyin name on a US-hosted throwaway domain would look stranger,
  * not less strange.
  */
+import { randomInt } from "node:crypto";
 
 const FIRST = [
   "james", "john", "robert", "michael", "william", "david", "richard", "joseph",
@@ -114,27 +115,69 @@ const MAX_LEN = 24;
  * @param {number}   [opts.maxLen]   truncate to this length (some providers cap it)
  * @returns {string} lowercase [a-z0-9._-], guaranteed non-empty
  */
-export function humanLocalPart({ taken, tries = 12, maxLen = MAX_LEN } = {}) {
+export function humanLocalPart(opts = {}) {
+  return humanIdentity(opts).localPart;
+}
+
+/**
+ * Same generation, but also returns the person the address was built from.
+ *
+ * The display name has to agree with the address. `kimberlyroberts0920` paired
+ * with a display name of `user_63dbcd` is a contradiction a real signup never
+ * produces — and it was the single most mechanical string we sent, undoing the
+ * work the human-looking address was doing.
+ *
+ * @returns {{localPart: string, first: string, last: string, fullName: string}}
+ */
+export function humanIdentity({ taken, tries = 12, maxLen = MAX_LEN } = {}) {
   const clean = (s) =>
     s.toLowerCase().replace(/[^a-z0-9._-]/g, "").replace(/^[._-]+|[._-]+$/g, "").slice(0, maxLen);
 
   for (let i = 0; i < tries; i++) {
-    const candidate = clean(pick(STYLES)(pick(FIRST), pick(LAST), birthday()));
-    if (!candidate) continue;
-    if (!taken || !taken(candidate)) return candidate;
+    const first = pick(FIRST);
+    const last = pick(LAST);
+    const localPart = clean(pick(STYLES)(first, last, birthday()));
+    if (!localPart) continue;
+    if (!taken || !taken(localPart)) {
+      return { localPart, first, last, fullName: displayName(first, last) };
+    }
   }
 
   // Exhausted the random attempts — almost certainly a very small `taken`
   // space (a test, or a tiny provider cap). Append digits until free rather
   // than returning a known-duplicate.
-  const base = clean(`${pick(FIRST)}${pick(LAST)[0]}`) || "user";
+  const first = pick(FIRST);
+  const last = pick(LAST);
+  const base = clean(`${first}${last[0]}`) || "user";
   for (let n = 0; n < 10_000; n++) {
     const suffix = String(Math.floor(Math.random() * 100_000));
-    const candidate = `${base.slice(0, Math.max(1, maxLen - suffix.length))}${suffix}`;
-    if (!taken || !taken(candidate)) return candidate;
+    const localPart = `${base.slice(0, Math.max(1, maxLen - suffix.length))}${suffix}`;
+    if (!taken || !taken(localPart)) {
+      return { localPart, first, last, fullName: displayName(first, last) };
+    }
   }
   // Unreachable in practice; better than silently returning a duplicate.
   throw new Error("无法生成未占用的邮箱前缀");
+}
+
+/**
+ * Display name in one of the forms people actually type into a signup form.
+ *
+ * Not always "First Last": plenty of users enter just a first name, or a
+ * lowercase handle. Uniform "First Last" across every account would itself be
+ * a pattern.
+ */
+function displayName(first, last) {
+  const F = first.charAt(0).toUpperCase() + first.slice(1);
+  const L = last.charAt(0).toUpperCase() + last.slice(1);
+  switch (randomInt(6)) {
+    case 0: return `${F} ${L}`;
+    case 1: return `${F} ${L}`;      // weighted: the most common shape
+    case 2: return F;                 // first name only
+    case 3: return `${F} ${L.charAt(0)}.`;
+    case 4: return first;             // lowercase handle
+    default: return `${F} ${L}`;
+  }
 }
 
 export const __TEST__ = { FIRST, LAST, STYLES, birthday };

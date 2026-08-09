@@ -29,7 +29,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { Status } from "./store.mjs";
 import { ContextClient, isTransient } from "./contextai.mjs";
-import { humanLocalPart } from "./names.mjs";
+import { humanIdentity } from "./names.mjs";
 import { serializeDevice, makeDevice } from "./device.mjs";
 import { computeRealFingerprint } from "./fingerprint.mjs";
 import { Semaphore, sleep, retry } from "../core/concurrency.mjs";
@@ -199,21 +199,16 @@ export async function registerOne(deps, { onStep = () => {}, onNote = () => {}, 
 
   // 1. Mailbox first: if this fails there is nothing to persist yet.
   let mailbox;
+  // The identity is generated once and reused for both the address and the
+  // display name. They must agree: `kimberlyroberts0920` paired with a display
+  // name of `user_63dbcd` is a contradiction no real signup produces, and it
+  // undid the work the human-looking address was doing.
+  const identity = humanIdentity({
+    taken: (lp) => store.localPartTaken(lp),
+    maxLen: mail.maxLocalLen ?? 24,
+  });
   try {
-    // Human-looking prefix (name + birthday) rather than random hex — the
-    // latter reads as machine-generated at a glance. `taken` consults the DB so
-    // the retry loop can avoid a collision instead of discovering it later at
-    // the UNIQUE constraint, which would waste a whole registration.
-    //
-    // maxLen comes from the provider: temporam truncates to 8 characters, and
-    // checking uniqueness on a string the provider then cuts down is how a
-    // "unique" prefix becomes a duplicate (measured: 69 collisions per 500).
-    mailbox = await mail.createMailbox(
-      humanLocalPart({
-        taken: (lp) => store.localPartTaken(lp),
-        maxLen: mail.maxLocalLen ?? 24,
-      }),
-    );
+    mailbox = await mail.createMailbox(identity.localPart);
   } catch (err) {
     // A mail outage or bad credential will fail identically for every account —
     // fatal so the batch stops instead of burning through the whole run.
@@ -225,7 +220,7 @@ export async function registerOne(deps, { onStep = () => {}, onNote = () => {}, 
 
   // 2. Persist immediately, so a crash after this point is still visible.
   const password = config.accountPassword || randomPassword();
-  const name = `user_${randomBytes(3).toString("hex")}`;
+  const name = identity.fullName;
   let account = store.createAccount({ email: mailbox.address, password, name });
 
   const fail = (stage, err) => {
