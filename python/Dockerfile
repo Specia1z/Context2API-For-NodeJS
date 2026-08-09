@@ -16,6 +16,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN pip install --no-cache-dir websockets httpx
 
+# Distro chromium lands here. Pinned rather than probed so a base-image change
+# that moves the binary fails at startup with a clear message, instead of at the
+# first solve.
+ENV SOLVER_BROWSER_PATH=/usr/bin/chromium
+
 WORKDIR /app
 COPY turnstile_solver.py solver_service.py ./
 
@@ -24,10 +29,13 @@ COPY turnstile_solver.py solver_service.py ./
 RUN useradd -m -u 10001 solver && chown -R solver /app
 USER solver
 
-ENV SOLVER_HOST=0.0.0.0 \
+# dual = 同时监听 IPv4 与 IPv6。
+# 不用 "::"：实测 IPV6_V6ONLY=1，IPv4 客户端会被拒绝。
+# 也不用 0.0.0.0：那样 IPv6 客户端连不上。
+ENV SOLVER_HOST=dual \
     SOLVER_PORT=8191 \
     SOLVER_HEADLESS=true \
-    SOLVER_MAX_SESSIONS=3
+    SOLVER_MAX_CONCURRENT=4
 
 EXPOSE 8191
 

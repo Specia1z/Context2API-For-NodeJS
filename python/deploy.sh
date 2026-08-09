@@ -103,6 +103,10 @@ SOLVER_MEM_LIMIT=$mem
 # 实测无头可用（关键是覆盖 UA，代码已处理），且比有头更快。
 SOLVER_HEADLESS=true
 
+# 浏览器可执行文件路径。留空则自动探测常见位置。
+# Docker 镜像里已固定为 /usr/bin/chromium。
+SOLVER_BROWSER_PATH=
+
 # 单次求解超时（秒）
 SOLVER_TIMEOUT=90
 

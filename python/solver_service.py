@@ -78,6 +78,10 @@ def _bind_host(value: str):
 # interface, so the banner says so explicitly.
 API_KEY = os.environ.get("SOLVER_KEY", "")
 HEADLESS = os.environ.get("SOLVER_HEADLESS", "true").lower() != "false"
+# Explicit browser path. Empty means probe the usual locations — fine on a
+# normal install, but pinning it makes a base-image change that moves the binary
+# fail at startup with a clear message instead of at the first solve.
+BROWSER_PATH = os.environ.get("SOLVER_BROWSER_PATH", "")
 # In-flight renders allowed on the shared page. One browser serves all requests
 # (measured: 5 concurrent renders on one page in 8.7s, all tokens distinct), so
 # this bounds page resources rather than process count.
@@ -143,7 +147,8 @@ class SharedWindow:
             if session is None:
                 session = CaptchaSession(
                     site_key=site_key, origin=origin,
-                    headless=HEADLESS, timeout=SOLVE_TIMEOUT,
+                    headless=HEADLESS, browser_path=BROWSER_PATH,
+                    timeout=SOLVE_TIMEOUT,
                 )
                 await session.open()
                 self._windows[key] = session
@@ -383,10 +388,18 @@ async def _client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) ->
 
 
 async def main() -> None:
-    if not find_browser(""):
-        raise SystemExit("未找到可用浏览器（Chrome / Edge / Chromium）")
+    # Validate the CONFIGURED path, not just any browser on the box. Checking
+    # find_browser("") instead let a wrong SOLVER_BROWSER_PATH start cleanly and
+    # only fail at the first solve — the opposite of why the setting exists.
+    exe = find_browser(BROWSER_PATH)
+    if not exe:
+        raise SystemExit(
+            f"未找到可用浏览器: SOLVER_BROWSER_PATH={BROWSER_PATH!r}"
+            if BROWSER_PATH
+            else "未找到可用浏览器（Chrome / Edge / Chromium），"
+                 "可用 SOLVER_BROWSER_PATH 指定路径"
+        )
 
-    exe = find_browser("")
     # Reclaim profiles left by processes that were killed rather than closed —
     # a hard kill skips close(), and they accumulate (measured: 51 orphaned
     # directories after a series of test runs).

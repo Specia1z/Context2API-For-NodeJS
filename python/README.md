@@ -73,6 +73,7 @@ CAPSOLVER_BASE=http://solver-host:8191
 | `SOLVER_PORT` | `8191` | 端口 |
 | `SOLVER_KEY` | 空 | 共享密钥。留空则不鉴权 |
 | `SOLVER_HEADLESS` | `true` | 无头模式 |
+| `SOLVER_BROWSER_PATH` | 空 | 浏览器路径，留空自动探测 |
 | `SOLVER_MAX_CONCURRENT` | `6` | 并发上限。**所有请求共用一个浏览器窗口** |
 | `SOLVER_TIMEOUT` | `90` | 单次求解超时（秒） |
 | `SOLVER_WINDOW_MAX_SOLVES` | `50` | 窗口重建阈值（求解次数） |
