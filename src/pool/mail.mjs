@@ -62,6 +62,19 @@ class BaseProvider {
     this.dispatcher = dispatcher;
   }
 
+  /**
+   * Longest local-part this provider keeps intact.
+   *
+   * Callers must generate within it. A provider that silently truncates turns
+   * a unique prefix into a colliding one: temporam caps at 8, where 500
+   * generated names collided 69 times once cut down — the caller had already
+   * checked uniqueness on the full string, so the clash surfaced only as a
+   * failed registration.
+   */
+  get maxLocalLen() {
+    return 24;
+  }
+
   async _json(method, path, { headers = {}, body, timeoutMs = 20_000 } = {}) {
     let res;
     try {
@@ -194,7 +207,12 @@ export class VMailProvider extends BaseProvider {
   }
 
   async createMailbox(name = randomLocalPart()) {
-    const body = { name };
+    // `localPart` is the field this API honours. It was `name` here, which the
+    // server silently ignores — it then invents its own address
+    // (`dark-bird-806@…`), so every requested prefix was discarded. Probed all
+    // the plausible spellings against the live endpoint; only `localPart`
+    // round-trips the value we ask for.
+    const body = { localPart: name };
     if (this.domain) body.domain = this.domain;
     if (this.expiresIn > 0) body.expiresIn = this.expiresIn;
     const data = (await this._json("POST", "/mailboxes", { headers: this.#auth, body }))?.data;
@@ -273,6 +291,11 @@ export class TemporamProvider extends BaseProvider {
 
   describe() {
     return `temporam(${this.baseUrl}, @${this.domain || "自动选择"})`;
+  }
+
+  /** This provider hard-truncates the local-part to 8 characters. */
+  get maxLocalLen() {
+    return 8;
   }
 
   get #headers() {

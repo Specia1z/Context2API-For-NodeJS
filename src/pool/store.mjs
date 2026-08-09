@@ -233,6 +233,21 @@ export class Store {
     return this.db.prepare("SELECT * FROM accounts WHERE ctx_key=?").get(ctxKey) ?? null;
   }
 
+  /**
+   * Is this mailbox local-part already used by any account?
+   *
+   * Matches on the local-part rather than the full address: the same prefix on
+   * a different domain is still a reused identity, and providers may pick the
+   * domain themselves. Cheap enough to call in a generate-and-retry loop —
+   * `email` is UNIQUE, so SQLite already has an index on it.
+   */
+  localPartTaken(localPart) {
+    const row = this.db
+      .prepare("SELECT 1 FROM accounts WHERE email = ? OR email LIKE ? LIMIT 1")
+      .get(localPart, `${localPart}@%`);
+    return row !== undefined;
+  }
+
   /** Full-row update of the mutable registration fields. */
   updateAccount(a) {
     this.db
