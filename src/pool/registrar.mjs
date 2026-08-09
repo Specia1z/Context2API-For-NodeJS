@@ -189,7 +189,9 @@ function randomPassword() {
  * @param {AbortSignal} [signal]
  * @returns {Promise<object>} the persisted, active account row
  */
-export async function registerOne(deps, { onStep = () => {}, onNote = () => {}, signal } = {}) {
+export async function registerOne(deps, {
+  onStep = () => {}, onNote = () => {}, signal, captchaSession: sharedSession = null,
+} = {}) {
   const { store, mail, proxies, config } = deps;
   const step = (name, detail) => {
     onStep(name, detail);
@@ -261,7 +263,7 @@ export async function registerOne(deps, { onStep = () => {}, onNote = () => {}, 
     synthetic: !realFp,
   });
 
-  // One browser for all of this account's solves.
+  // Solve browser, shared across the whole batch when the caller supplies one.
   //
   // Tokens are single-use — replaying one returns
   // `403 {"code":"VERIFICATION_FAILED"}` — so sign-up and sign-in each need
@@ -270,7 +272,12 @@ export async function registerOne(deps, { onStep = () => {}, onNote = () => {}, 
   // first succeeded, widget rendered but callback never firing. One session
   // solving twice took 3.7s then 2.7s, because the profile already carries
   // Cloudflare's clearance state.
-  const captchaSession = config.captcha?.mode === "browser"
+  //
+  // Reusing it ACROSS accounts too saves a ~4s launch each: a batch of 5 went
+  // from 5 launches to 1. The solve browser never issues a registration
+  // request — it only renders the widget — so sharing its profile does not link
+  // the accounts from the upstream's point of view.
+  const ownSession = sharedSession === null && config.captcha?.mode === "browser"
     ? new CaptchaSession({
       origin: config.baseUrl || "https://workspace.context.ai",
       siteKey: config.captcha.siteKey,
@@ -280,6 +287,7 @@ export async function registerOne(deps, { onStep = () => {}, onNote = () => {}, 
       signal,
     })
     : null;
+  const captchaSession = sharedSession ?? ownSession;
 
   const client = new ContextClient({
     dispatcher,
@@ -370,7 +378,10 @@ export async function registerOne(deps, { onStep = () => {}, onNote = () => {}, 
   } finally {
     // Must run on every path: the session owns a Chrome process, and leaking
     // one per account would exhaust the host during a batch.
-    if (captchaSession) await captchaSession.close().catch(() => {});
+    // Close only a session WE created. Closing a caller-supplied one would kill
+    // the browser the rest of the batch is still using — every later account
+    // would then fail its captcha.
+    if (ownSession) await ownSession.close().catch(() => {});
   }
 }
 
@@ -390,6 +401,28 @@ export async function registerBatch(deps, count, {
   onLog = () => {},
 } = {}) {
   const sem = new Semaphore(concurrency);
+  // One solve browser for the whole batch instead of one per account.
+  //
+  // Each account needs two tokens and tokens are single-use, so the solves
+  // themselves cannot be shared — but the BROWSER can. Launching Chrome costs
+  // ~4s while a solve on an already-open page takes ~3s, so a batch of 5 was
+  // spending ~20s purely on launches. Measured: one page renders several
+  // widgets concurrently and each returns a distinct token (3 at once in 5.8s,
+  // 5 in 8.7s), so this also serves concurrent accounts.
+  //
+  // Safe to share: the solve browser only ever loads our widget shell and never
+  // issues a registration request, so the upstream never sees it.
+  const { config } = deps;
+  const batchSession = config.captcha?.mode === "browser"
+    ? new CaptchaSession({
+      origin: config.baseUrl || "https://workspace.context.ai",
+      siteKey: config.captcha.siteKey,
+      headless: config.captcha.headless ?? true,
+      browserPath: config.captcha.browserPath ?? "",
+      timeoutMs: config.captcha.timeoutMs ?? 90_000,
+      signal,
+    })
+    : null;
   const summary = { total: count, succeeded: 0, failed: 0 };
   let lastLaunch = 0;
 
@@ -409,6 +442,7 @@ export async function registerBatch(deps, count, {
           await spaceLaunch();
           return registerOne(deps, {
             signal,
+            captchaSession: batchSession,
             onStep: (step, detail) => {
               onProgress({ index, label, status: "running", step, ...detail });
               // Also surface each step as a log line. Progress events only
@@ -451,6 +485,10 @@ export async function registerBatch(deps, count, {
     await Promise.all(Array.from({ length: count }, (_, i) => sem.run(() => one(i))));
   } catch (err) {
     onLog(`⛔ 批量注册中止: ${err.message}`);
+  } finally {
+    // Must run on every path including a fatal abort: the session owns a Chrome
+    // process, and leaking one per batch would exhaust the host.
+    if (batchSession) await batchSession.close().catch(() => {});
   }
   onLog(`完成: 成功 ${summary.succeeded}, 失败 ${summary.failed}`);
   return summary;

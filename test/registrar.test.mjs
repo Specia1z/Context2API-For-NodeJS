@@ -446,3 +446,27 @@ describe("autofill", () => {
     store.close();
   });
 });
+
+describe("求解浏览器跨账号复用", () => {
+  test("传入的会话不得被 registerOne 关闭", async () => {
+    // The batch owns the session; closing it inside registerOne would kill the
+    // browser the remaining accounts still need, and every later captcha would
+    // fail. Only a session registerOne created itself may be closed.
+    const { registerOne } = await import("../src/pool/registrar.mjs");
+    let closed = 0;
+    const shared = { solve: async () => "TOKEN", close: async () => { closed++; } };
+
+    const store = new Store(":memory:");
+    const deps = {
+      store,
+      // Fails at the mailbox step, which is the earliest exit — even that path
+      // must leave the shared session alone.
+      mail: { createMailbox: async () => { throw new Error("mail down"); }, maxLocalLen: 24 },
+      proxies: { next: () => ({ proxy: null, dispatcher: null, label: "d" }), report() {} },
+      config: { captcha: { mode: "browser", siteKey: "0xK" }, keyName: "k" },
+    };
+    await registerOne(deps, { captchaSession: shared }).catch(() => {});
+    assert.equal(closed, 0, "共享会话被误关闭");
+    store.close();
+  });
+});
