@@ -24,6 +24,7 @@ import { retry } from "../core/concurrency.mjs";
 import { createLogger } from "../core/logger.mjs";
 import * as pow from "./pow.mjs";
 import { solve as solveCaptcha, fetchSiteKey, CaptchaError } from "./captcha.mjs";
+import { makeDevice } from "./device.mjs";
 
 const log = createLogger("pool.contextai");
 
@@ -43,38 +44,34 @@ const PATHS = {
  * way in the Go implementation; keep it.
  *
  * The rest mirrors what a real Chrome sends for a same-origin `fetch()` from
- * the sign-up page, captured from an actual browser. Two things matter beyond
- * mere completeness:
+ * the sign-up page, captured from an actual browser:
  *
- *   · Sec-CH-UA must agree with User-Agent. Claiming Chrome 149 in one header
- *     and 151 in another is a contradiction no real browser produces — worse
- *     than omitting both.
  *   · Sec-Fetch-* describe a same-origin XHR. Their absence marks the request
  *     as not coming from a page at all.
- *
- * CHROME_MAJOR is the single place the version lives, so the two headers
- * cannot drift apart again.
+ *   · X-Visitor-Id is the site's own device fingerprint. Its fetch plugin
+ *     stamps it on EVERY request, so a request without one looks like no real
+ *     browser — and every account we made shared that absence, which clusters
+ *     a batch trivially. See device.mjs.
+ *   · Sec-CH-UA must agree with User-Agent, and both must agree with the
+ *     device's platform. Windows in one header and macOS in another is a
+ *     contradiction no real browser produces — worse than omitting both. All
+ *     three therefore derive from one device object.
  */
-const CHROME_MAJOR = 151;
-
-function baseHeaders(base) {
+function baseHeaders(base, device) {
   return {
     "Content-Type": "application/json",
     Accept: "*/*",
     "Accept-Language": "en-US,en;q=0.9",
     Origin: base,
     Referer: `${base}/sign-up`,
-    "User-Agent":
-      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-      `(KHTML, like Gecko) Chrome/${CHROME_MAJOR}.0.0.0 Safari/537.36`,
-    "Sec-CH-UA":
-      `"Not=A?Brand";v="99", "Google Chrome";v="${CHROME_MAJOR}", ` +
-      `"Chromium";v="${CHROME_MAJOR}"`,
+    "User-Agent": device.userAgent,
+    "Sec-CH-UA": device.secChUa,
     "Sec-CH-UA-Mobile": "?0",
-    "Sec-CH-UA-Platform": '"Windows"',
+    "Sec-CH-UA-Platform": device.secChUaPlatform,
     "Sec-Fetch-Dest": "empty",
     "Sec-Fetch-Mode": "cors",
     "Sec-Fetch-Site": "same-origin",
+    "X-Visitor-Id": device.visitorId,
   };
 }
 
@@ -143,9 +140,18 @@ export class ContextClient {
     beforeAttempt = null,
     /** Optional (event, detail) sink for live progress, e.g. captcha solving. */
     onEvent = null,
+    /**
+     * Device fingerprint. Injectable so a re-login can reuse the device the
+     * account originally registered from — an account whose fingerprint
+     * changes on every request is its own anomaly.
+     */
+    device = null,
   } = {}) {
     this.base = baseUrl.replace(/\/+$/, "");
-    this.headers = baseHeaders(this.base);
+    // One device per client, i.e. per account. Sharing a fingerprint across a
+    // batch is precisely what makes the batch identifiable as one operator.
+    this.device = device ?? makeDevice();
+    this.headers = baseHeaders(this.base, this.device);
     this.dispatcher = dispatcher;
     this.cookies = cookies;
     this.powEnabled = powEnabled;
