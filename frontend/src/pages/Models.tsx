@@ -41,8 +41,33 @@ function perMillion(v?: string) {
   const n = Number(v);
   if (!Number.isFinite(n) || n === 0) return null;
   const m = n * 1_000_000;
-  // Keep small values legible instead of rounding them to $0.00.
-  return m < 1 ? `$${m.toFixed(3)}` : `$${m.toFixed(2)}`;
+  // Precision scales with magnitude. A fixed 2-3 decimals would print the
+  // cheapest entries in the catalog (down to $0.0001/M) as "$0.000" — i.e.
+  // free, which they are not.
+  if (m < 0.01) return `$${m.toFixed(4)}`;
+  if (m < 1) return `$${m.toFixed(3)}`;
+  return `$${m.toFixed(2)}`;
+}
+
+/**
+ * The token-price rows worth showing for a language-style model.
+ *
+ * Cache WRITE was missing entirely from the first version: 44 models publish
+ * `input_cache_write` and none of it reached the card, even though it is the
+ * expensive half of caching (1.25-2x base input, versus 0.1x to read). Showing
+ * only the read price makes caching look strictly cheaper than it is.
+ */
+function tokenRows(p: CatalogPricing): Array<{ label: string; value: string; tone?: string }> {
+  const rows: Array<{ label: string; value: string; tone?: string }> = [];
+  const inp = perMillion(p.input);
+  const out = perMillion(p.output);
+  const cr = perMillion(p.input_cache_read);
+  const cw = perMillion(p.input_cache_write);
+  if (inp) rows.push({ label: "输入", value: inp });
+  if (out) rows.push({ label: "输出", value: out });
+  if (cr) rows.push({ label: "缓存读", value: cr, tone: "text-success" });
+  if (cw) rows.push({ label: "缓存写", value: cw, tone: "text-warning" });
+  return rows;
 }
 
 /**
@@ -99,12 +124,28 @@ function priceSummary(
   return { main: `${inp} / ${out}`, sub: "输入 / 输出 · 每百万 token" };
 }
 
+/**
+ * One model.
+ *
+ * Structured as three bands — identity, capability, price — separated by rules,
+ * so the eye can compare the same band across a grid of cards. The first
+ * version stacked everything with no separation and put the price in a corner,
+ * which made a wall of cards impossible to scan.
+ *
+ * Token prices render as a labelled table rather than a single line: a language
+ * model has up to four distinct rates (input, output, cache read, cache write)
+ * and collapsing them into "$1.30 / $7.80" hides the two that decide whether
+ * caching pays off.
+ */
 function ModelCard({ m }: { m: CatalogModel }) {
   const [copied, setCopied] = useState(false);
   const brand = m.id.includes("/") ? m.id.split("/")[0] : "other";
-  const price = priceSummary(m.pricing, m.modelType, m.tags);
   const host = m.specification?.provider;
-  const cacheRead = perMillion(m.pricing.input_cache_read);
+  const rows = tokenRows(m.pricing);
+  const special = priceSummary(m.pricing, m.modelType, m.tags);
+  // Non-token pricing (per image / per second / per character) has no rows;
+  // those models show the single summary figure instead of a table.
+  const useTable = rows.length > 0;
 
   const copyId = () => {
     navigator.clipboard.writeText(m.id);
@@ -113,56 +154,89 @@ function ModelCard({ m }: { m: CatalogModel }) {
   };
 
   return (
-    <div className="group flex flex-col rounded-xl border bg-card p-3 transition-colors hover:border-primary/30">
-      <div className="flex items-start gap-2.5">
-        <span className="mt-0.5 shrink-0"><BrandIcon brand={brand} size={20} /></span>
+    <div className="group flex flex-col overflow-hidden rounded-xl border bg-card transition-all hover:border-primary/40 hover:shadow-[var(--shadow-raised)]">
+      <div className="flex items-start gap-2.5 p-3 pb-2.5">
+        <span className="mt-0.5 shrink-0"><BrandIcon brand={brand} size={22} /></span>
         <div className="min-w-0 flex-1">
-          <div className="truncate text-[13px] font-medium leading-tight" title={m.name}>
+          <div className="truncate text-[13px] font-semibold leading-tight" title={m.name}>
             {m.name}
           </div>
           <button
             onClick={copyId}
             title="点击复制模型 ID"
-            className="mt-0.5 flex max-w-full items-center gap-1 text-[10px] text-muted-foreground transition-colors hover:text-foreground"
+            className="mt-1 flex max-w-full items-center gap-1 rounded text-[10px] text-muted-foreground transition-colors hover:text-foreground"
           >
             <span className="truncate font-mono">{m.id}</span>
             {copied
               ? <Check className="size-2.5 shrink-0 text-success" />
-              : <Copy className="size-2.5 shrink-0 opacity-0 transition-opacity group-hover:opacity-100" />}
+              : <Copy className="size-2.5 shrink-0 opacity-0 transition-opacity group-hover:opacity-60" />}
           </button>
         </div>
       </div>
 
       {m.description && (
-        <p className="mt-2 line-clamp-2 text-[11px] leading-relaxed text-muted-foreground" title={m.description}>
+        <p
+          className="line-clamp-2 px-3 pb-2.5 text-[11px] leading-relaxed text-muted-foreground"
+          title={m.description}
+        >
           {m.description}
         </p>
       )}
 
       {!!m.tags?.length && (
-        <div className="mt-2 flex flex-wrap gap-1">
+        <div className="flex flex-wrap gap-1 px-3 pb-2.5">
           {m.tags.slice(0, 4).map((t) => (
-            <span key={t} className="rounded bg-secondary px-1.5 py-0.5 text-[10px] text-muted-foreground">
+            <span
+              key={t}
+              className="rounded-full border border-border/60 px-1.5 py-px text-[10px] text-muted-foreground"
+            >
               {TAG_LABEL[t] ?? t}
             </span>
           ))}
+          {m.tags.length > 4 && (
+            <span className="px-1 text-[10px] text-muted-foreground/60">+{m.tags.length - 4}</span>
+          )}
         </div>
       )}
 
-      <div className="mt-auto flex items-end justify-between gap-2 border-t pt-2.5" style={{ marginTop: "auto", paddingTop: "0.625rem" }}>
-        <div className="min-w-0">
-          <div className={cn("tnum truncate text-[13px] font-semibold",
-            price.main === "价格未公布" && "font-normal text-muted-foreground")}>{price.main}</div>
-          {price.sub && <div className="truncate text-[10px] text-muted-foreground">{price.sub}</div>}
-          {cacheRead && (
-            <div className="truncate text-[10px] text-success">缓存读 {cacheRead}</div>
+      {/* Price band sits at the bottom of every card at the same offset, so a
+          grid lines up regardless of how long the name or description ran. */}
+      <div className="mt-auto border-t bg-muted/30 px-3 py-2.5">
+        {useTable ? (
+          <div className="grid grid-cols-2 gap-x-3 gap-y-1">
+            {rows.map((r) => (
+              <div key={r.label} className="flex items-baseline justify-between gap-1">
+                <span className="text-[10px] text-muted-foreground">{r.label}</span>
+                <span className={cn("tnum text-[11px] font-medium", r.tone)}>{r.value}</span>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="flex items-baseline justify-between gap-2">
+            <span
+              className={cn(
+                "tnum truncate text-[13px] font-semibold",
+                special.main === "价格未公布" && "text-[11px] font-normal text-muted-foreground",
+              )}
+            >
+              {special.main}
+            </span>
+            {special.sub && (
+              <span className="shrink-0 text-[10px] text-muted-foreground">{special.sub}</span>
+            )}
+          </div>
+        )}
+
+        <div className="mt-2 flex items-center justify-between gap-2 border-t border-border/50 pt-1.5">
+          <span className="text-[10px] text-muted-foreground/70">
+            {useTable ? "每百万 token" : " "}
+          </span>
+          {host && (
+            <span className="truncate text-[10px] text-muted-foreground/70" title="实际承载方">
+              {host}
+            </span>
           )}
         </div>
-        {host && (
-          <span className="shrink-0 text-[10px] text-muted-foreground/70" title="实际承载方">
-            {host}
-          </span>
-        )}
       </div>
     </div>
   );
