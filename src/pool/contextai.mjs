@@ -41,16 +41,40 @@ const PATHS = {
 /**
  * `Origin` is mandatory — upstream returns 403 without it. Learned the hard
  * way in the Go implementation; keep it.
+ *
+ * The rest mirrors what a real Chrome sends for a same-origin `fetch()` from
+ * the sign-up page, captured from an actual browser. Two things matter beyond
+ * mere completeness:
+ *
+ *   · Sec-CH-UA must agree with User-Agent. Claiming Chrome 149 in one header
+ *     and 151 in another is a contradiction no real browser produces — worse
+ *     than omitting both.
+ *   · Sec-Fetch-* describe a same-origin XHR. Their absence marks the request
+ *     as not coming from a page at all.
+ *
+ * CHROME_MAJOR is the single place the version lives, so the two headers
+ * cannot drift apart again.
  */
+const CHROME_MAJOR = 151;
+
 function baseHeaders(base) {
   return {
     "Content-Type": "application/json",
+    Accept: "*/*",
+    "Accept-Language": "en-US,en;q=0.9",
     Origin: base,
     Referer: `${base}/sign-up`,
     "User-Agent":
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-      "(KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36",
-    "Accept-Language": "en-US,en;q=0.9",
+      `(KHTML, like Gecko) Chrome/${CHROME_MAJOR}.0.0.0 Safari/537.36`,
+    "Sec-CH-UA":
+      `"Not=A?Brand";v="99", "Google Chrome";v="${CHROME_MAJOR}", ` +
+      `"Chromium";v="${CHROME_MAJOR}"`,
+    "Sec-CH-UA-Mobile": "?0",
+    "Sec-CH-UA-Platform": '"Windows"',
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "same-origin",
   };
 }
 
