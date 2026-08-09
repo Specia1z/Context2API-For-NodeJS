@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, setToken, setUnauthorizedHandler, getToken } from "@/lib/api";
 import { useToasts } from "@/lib/hooks";
-import { Button, Card, CardBody, Input, StatusBadge, Spinner } from "@/components/shared";
+import { Button, Card, CardBody, StatusBadge, Spinner } from "@/components/shared";
 import { cn } from "@/lib/utils";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import Overview from "@/pages/Overview";
@@ -12,6 +12,7 @@ import Automation from "@/pages/Automation";
 import Playground from "@/pages/Playground";
 import Settings from "@/pages/Settings";
 import Models from "@/pages/Models";
+import Login from "@/pages/Login";
 import {
   LayoutDashboard, Users, UserPlus, BarChart3, Bot, FlaskConical, LogOut, CheckCircle2, XCircle, Info, SlidersHorizontal, Boxes,
 } from "lucide-react";
@@ -103,32 +104,14 @@ export default function App() {
 
   if (!authed) {
     return (
-      <div className="flex h-full items-center justify-center p-4">
-        <Card className="animate-in w-full max-w-sm">
-          <CardBody className="space-y-4">
-            <div className="text-center">
-              <div className="text-lg font-semibold">Context2API</div>
-              <div className="mt-1 text-xs text-muted-foreground">
-                {authRequired ? "请输入管理密码" : "未设置密码，直接进入"}
-              </div>
-            </div>
-            {authRequired && (
-              <Input
-                type="password"
-                placeholder="管理密码"
-                value={password}
-                autoFocus
-                onChange={(e) => setPassword(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && login()}
-              />
-            )}
-            {loginErr && <div className="text-xs text-destructive">{loginErr}</div>}
-            <Button variant="primary" className="w-full" loading={busy} onClick={login}>
-              进入控制台
-            </Button>
-          </CardBody>
-        </Card>
-      </div>
+      <Login
+        authRequired={authRequired}
+        password={password}
+        setPassword={setPassword}
+        loginErr={loginErr}
+        busy={busy}
+        onLogin={login}
+      />
     );
   }
 

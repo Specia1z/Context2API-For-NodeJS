@@ -196,3 +196,57 @@
 .pulse-live {
   animation: pulse-ring 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
 }
+
+/* Login-page ambient drift. Long durations and small translations: the motion
+ * should register as "alive" in peripheral vision, never as something moving. */
+@keyframes aurora-a {
+  0%, 100% { transform: translate(0, 0) scale(1); }
+  50%      { transform: translate(6%, 8%) scale(1.12); }
+}
+@keyframes aurora-b {
+  0%, 100% { transform: translate(0, 0) scale(1.05); }
+  50%      { transform: translate(-7%, -6%) scale(1); }
+}
+.aurora-drift-a { animation: aurora-a 22s ease-in-out infinite; }
+.aurora-drift-b { animation: aurora-b 26s ease-in-out infinite; }
+
+@media (prefers-reduced-motion: reduce) {
+  .aurora-drift-a, .aurora-drift-b { animation: none; }
+}
+
+/* BlurText: per-segment reveal. The class is applied only once the element is
+ * in view, so the delay on each span produces the stagger. */
+@keyframes blur-in-top {
+  0%   { filter: blur(10px); opacity: 0; transform: translateY(-20px); }
+  50%  { filter: blur(5px);  opacity: 0.5; transform: translateY(3px); }
+  100% { filter: blur(0);    opacity: 1; transform: translateY(0); }
+}
+@keyframes blur-in-bottom {
+  0%   { filter: blur(10px); opacity: 0; transform: translateY(20px); }
+  50%  { filter: blur(5px);  opacity: 0.5; transform: translateY(-3px); }
+  100% { filter: blur(0);    opacity: 1; transform: translateY(0); }
+}
+.blur-in-top    { animation: blur-in-top 0.7s ease-out both; }
+.blur-in-bottom { animation: blur-in-bottom 0.7s ease-out both; }
+
+/* ShinyText: slide a gradient that is clipped to the glyphs. */
+@keyframes shine-sweep {
+  0%   { background-position: 150% center; }
+  100% { background-position: -50% center; }
+}
+.shiny-text {
+  animation-name: shine-sweep;
+  animation-timing-function: linear;
+  animation-iteration-count: infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  /* Land on the finished state rather than freezing mid-reveal. */
+  .blur-in-top, .blur-in-bottom {
+    animation: none;
+    filter: none;
+    opacity: 1;
+    transform: none;
+  }
+  .shiny-text { animation: none; }
+}
