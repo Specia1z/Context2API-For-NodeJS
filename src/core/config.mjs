@@ -194,6 +194,8 @@ function build() {
       usagePushSec: int("USAGE_PUSH_SEC", 60, { min: 0 }),
       creditRefreshMin: int("REFRESH_INTERVAL_MIN", 30, { min: 0 }),
       reviveMin: int("REVIVE_INTERVAL_MIN", 360, { min: 0 }),
+      // Purge of failed/pending rows. 0 disables it.
+      cleanupMin: int("CLEANUP_INTERVAL_MIN", 60, { min: 0 }),
     },
 
     registrar: {

@@ -180,6 +180,30 @@ export async function reportBadKey(deps, ctxKey, reason = "") {
     return { updated: true, outcome: Outcome.DISABLED };
   }
 
+  // 402 is authoritative and terminal: the upstream itself refused the request
+  // for lack of credits. Delete outright rather than re-probing.
+  //
+  // Re-probing was actively harmful here. It signs in, which costs a captcha
+  // solve (~10s, real money in capsolver mode), and the sign-in then trips the
+  // upstream's PER-ACCOUNT login limiter — which answers with
+  // "401 Invalid email or password" even though the password is correct
+  // (verified by capturing the wire payload: sent password === stored
+  // password, account created fine, next login → 403 "Too many attempts").
+  // So the recheck could not confirm anything; it just burned solves and
+  // mislabelled accounts.
+  //
+  // The stored balance is no argument against deleting: `credits` falls back to
+  // CREDITS_PER_ACCOUNT (600) whenever the post-registration balance read
+  // fails, so a row can read 600 while the real balance is 0. The 402 is the
+  // more reliable signal.
+  if (/402|credits_exhausted|no credits/i.test(reason)) {
+    const removed = store.deleteAccount(account.id);
+    log.warn("402 积分耗尽，删除账号", {
+      id: account.id, email: account.email, credits: account.credits, removed,
+    });
+    return { updated: true, outcome: Outcome.DISABLED, deleted: true, credits: account.credits };
+  }
+
   // Already written off — re-probing buys nothing and is not free. Each
   // recheck signs in, which now costs a captcha solve (~10s, and real money in
   // capsolver mode). Worse, it repeats: the relay releases the key after its

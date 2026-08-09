@@ -513,6 +513,26 @@ export class PoolService {
     }, "revive");
 
     this.#every(proxy.checkIntervalMin * 60_000, () => this.proxies.checkAll(), "proxy-check");
+
+    // Purge rows that can never serve a request again.
+    //
+    // Scoped deliberately to `failed` and `pending`: those never obtained a
+    // usable key, so nothing is lost. `disabled` is NOT swept — many of those
+    // rows are healthy accounts mislabelled by the upstream's per-account login
+    // limiter, which answers a correct password with
+    // "401 Invalid email or password" (verified on the wire). Deleting them
+    // would throw away working keys, so they stay until that is fixed.
+    // Accounts genuinely out of credits are removed at the point of the 402
+    // instead — see reportBadKey.
+    this.#every(pool.cleanupMin * 60_000, () => {
+      const failed = this.store.deleteByStatus(Status.FAILED);
+      const pending = this.store.deleteByStatus(Status.PENDING);
+      const n = failed + pending;
+      if (n) {
+        log.info(`清理无效账号 ${n} 个`, { failed, pending });
+        this.view.views.invalidate();
+      }
+    }, "cleanup");
   }
 
   async stop() {

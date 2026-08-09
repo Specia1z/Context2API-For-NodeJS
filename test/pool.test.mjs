@@ -354,7 +354,7 @@ describe("reportBadKey 复查开销", () => {
       config: { minUsableCredits: 1 },
     };
 
-    const r = await reportBadKey(deps, acct.ctx_key, "402 credits_exhausted");
+    const r = await reportBadKey(deps, acct.ctx_key, "429 rate limited");
     assert.equal(r.skipped, true);
     assert.equal(r.outcome, Status.DISABLED);
     assert.equal(r.updated, false, "已停用账号不应再产生状态变更");
@@ -372,7 +372,88 @@ describe("reportBadKey 复查开销", () => {
       proxies: { next: () => { probed = true; return { proxy: null, dispatcher: null, label: "x" }; }, report() {} },
       config: { minUsableCredits: 1 },
     };
-    await reportBadKey(deps, acct.ctx_key, "402 credits_exhausted").catch(() => {});
+    await reportBadKey(deps, acct.ctx_key, "429 rate limited").catch(() => {});
     assert.ok(probed, "活跃账号必须实际复查余额，而不是直接采信上报");
+  });
+});
+
+describe("402 处置", () => {
+  /**
+   * A 402 is the upstream itself refusing the request for lack of credits —
+   * authoritative and terminal. Re-probing it was actively harmful: the probe
+   * signs in, which costs a captcha solve, and the sign-in trips the upstream's
+   * per-account login limiter, which then answers "401 Invalid email or
+   * password" even for a correct password. So the recheck confirmed nothing and
+   * mislabelled healthy-looking rows while burning solves.
+   */
+  test("402 直接删除账号，不复查、不求解", async () => {
+    const { reportBadKey } = await import("../src/pool/credits.mjs");
+    const { s, a } = seeded();
+    let probed = false;
+    const deps = {
+      store: s,
+      proxies: { next: () => { probed = true; return { proxy: null, dispatcher: null, label: "x" }; }, report() {} },
+      config: { minUsableCredits: 1 },
+    };
+
+    const r = await reportBadKey(deps, a.ctx_key, "credits_exhausted");
+    assert.equal(r.deleted, true);
+    assert.equal(probed, false, "不得发起复查（复查会触发登录与人机验证）");
+    assert.equal(s.getAccount(a.id), null, "账号应已从数据库删除");
+  });
+
+  test("记录余额为 600 也照删——该值可能是注册时的兜底假定", async () => {
+    // `credits` falls back to CREDITS_PER_ACCOUNT when the post-registration
+    // balance read fails, so a row can read 600 while the true balance is 0.
+    // The 402 is the more reliable signal; a stale 600 must not veto deletion.
+    const { reportBadKey } = await import("../src/pool/credits.mjs");
+    const { s, a } = seeded();
+    assert.equal(a.credits, 600);
+    const deps = { store: s, proxies: { next: () => ({}), report() {} }, config: { minUsableCredits: 1 } };
+    const r = await reportBadKey(deps, a.ctx_key, "402 credits_exhausted No credits remaining.");
+    assert.equal(r.deleted, true);
+    assert.equal(s.getAccount(a.id), null);
+  });
+
+  test("非 402 的失败仍走复查，不误删", async () => {
+    const { reportBadKey } = await import("../src/pool/credits.mjs");
+    const { s, a } = seeded();
+    let probed = false;
+    const deps = {
+      store: s,
+      proxies: { next: () => { probed = true; return { proxy: null, dispatcher: null, label: "x" }; }, report() {} },
+      config: { minUsableCredits: 1 },
+    };
+    await reportBadKey(deps, a.ctx_key, "429 rate limited").catch(() => {});
+    assert.ok(probed, "限流等暂时性错误必须复查而非删除");
+    assert.ok(s.getAccount(a.id), "账号不应被删除");
+  });
+});
+
+describe("无效账号清理", () => {
+  test("只删 failed/pending，不碰 active/disabled/exhausted", () => {
+    const s = new Store(":memory:");
+    const mk = (email, status) => {
+      const a = s.createAccount({ email, password: "p" });
+      s.setStatus(a.id, status, "");
+      return a;
+    };
+    mk("a@x.com", Status.ACTIVE);
+    mk("d@x.com", Status.DISABLED);
+    mk("e@x.com", Status.EXHAUSTED);
+    mk("f1@x.com", Status.FAILED);
+    mk("f2@x.com", Status.FAILED);
+    mk("p@x.com", Status.PENDING);
+
+    const removed = s.deleteByStatus(Status.FAILED) + s.deleteByStatus(Status.PENDING);
+    assert.equal(removed, 3);
+    assert.equal(s.listAccounts(Status.FAILED).length, 0);
+    assert.equal(s.listAccounts(Status.PENDING).length, 0);
+    // disabled must survive: many of those rows are healthy accounts
+    // mislabelled by the upstream's per-account login limiter, which answers a
+    // correct password with "401 Invalid email or password".
+    assert.equal(s.listAccounts(Status.DISABLED).length, 1, "disabled 不得被清理");
+    assert.equal(s.listAccounts(Status.ACTIVE).length, 1);
+    assert.equal(s.listAccounts(Status.EXHAUSTED).length, 1);
   });
 });
