@@ -159,8 +159,15 @@ export async function retry(fn, {
     } catch (err) {
       lastError = err;
       if (attempt === retries || !shouldRetry(err)) throw err;
+      // Half jitter, not full. Full jitter (`random(0, ceiling)`) can return a
+      // near-zero delay — observed `delayMs=2` against a live 429 — which
+      // re-fires instantly, counts as another rejected request, and burns a
+      // retry slot without ever letting the limiter drain. Keeping half the
+      // window fixed guarantees the delay actually grows, while the random
+      // half still de-synchronises concurrent callers so they don't retry in
+      // lockstep waves.
       const ceiling = Math.min(maxMs, baseMs * 2 ** attempt);
-      const delayMs = Math.floor(Math.random() * ceiling);
+      const delayMs = Math.floor(ceiling / 2 + Math.random() * (ceiling / 2));
       onRetry?.({ attempt: attempt + 1, delayMs, error: err });
       await sleep(delayMs, signal);
     }

@@ -37,14 +37,25 @@ export const Outcome = {
   TRANSIENT: "transient",
 };
 
-/** Minimum gap between sign-in attempts, so a bulk refresh can't burst them. */
+/**
+ * Process-wide gate on sign-in attempts.
+ *
+ * Spacing only the FIRST attempt was not enough: the retries live inside
+ * ContextClient#post, so a burst of 429s produced up to
+ * `concurrency × (1 + retries)` unspaced sign-ins that kept the upstream
+ * limiter permanently tripped (observed: 4-6 attempts landing in the same
+ * second). Gating every attempt — retries included — is what actually lets the
+ * limiter drain.
+ */
 const SIGNIN_SPACING_MS = 400;
-let lastSignIn = 0;
+let signInChain = Promise.resolve();
 
-async function spaceSignIn(signal) {
-  const wait = lastSignIn + SIGNIN_SPACING_MS - Date.now();
-  lastSignIn = Date.now() + Math.max(0, wait);
-  if (wait > 0) await sleep(wait, signal);
+function spaceSignIn(signal) {
+  // Serialise through a promise chain so concurrent callers queue instead of
+  // all reading the same `lastSignIn` and computing the same zero wait.
+  const turn = signInChain.then(() => sleep(SIGNIN_SPACING_MS, signal).catch(() => {}));
+  signInChain = turn;
+  return turn;
 }
 
 /**
@@ -61,7 +72,10 @@ export async function refreshOne(deps, account, { signal } = {}) {
 
   const { proxy, dispatcher } = proxies.next();
   const mk = (cookies) => new ContextClient({
-    dispatcher, cookies, powEnabled: config.powEnabled, signal,
+    dispatcher, cookies, powEnabled: config.powEnabled, captcha: config.captcha, signal,
+    proxyUrl: proxy?.url ?? "",
+    // Gate every sign-in attempt, retries included.
+    beforeAttempt: (step) => (step === "sign-in" ? spaceSignIn(signal) : undefined),
     ...(config.baseUrl ? { baseUrl: config.baseUrl } : {}),
     ...(config.backoffBaseMs ? { backoffBaseMs: config.backoffBaseMs, backoffMaxMs: config.backoffMaxMs } : {}),
   });
@@ -94,7 +108,8 @@ export async function refreshOne(deps, account, { signal } = {}) {
 
   // Slow path: sign in, store the fresh cookie, then read the balance.
   try {
-    await spaceSignIn(signal);
+    // Spacing now happens per-attempt inside the client (see beforeAttempt),
+    // so calling it here too would double the gap on the first try.
     const client = mk("");
     await client.signIn(account.email, account.password);
     const credits = await client.checkCredits(account.org_id);
