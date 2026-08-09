@@ -47,6 +47,8 @@ import time
 import uuid
 from typing import Any, Optional
 
+import httpx
+
 from turnstile_solver import (
     CaptchaError, CaptchaSession, find_browser, sweep_stale_profiles,
 )
@@ -257,8 +259,29 @@ TASKS = Registry()
 
 async def _run_task(task: Task, website_url: str, site_key: str) -> None:
     try:
-        task.token = await POOL.solve(website_url, site_key)
+        # Hard ceiling around the whole attempt.
+        #
+        # The inner steps have their own timeouts, but nothing bounded the
+        # attempt as a WHOLE: waiting for a debug port, queueing on the
+        # concurrency semaphore, or a retry after a failed solve could each add
+        # up past SOLVE_TIMEOUT. Observed on a live deployment — a task sat at
+        # "processing" for over 150s and never produced an error, which is worse
+        # than failing: the caller has nothing to act on.
+        #
+        # Generous multiplier because one retry on a fresh window is legitimate,
+        # and the queue wait is not the solve's fault.
+        task.token = await asyncio.wait_for(
+            POOL.solve(website_url, site_key),
+            timeout=SOLVE_TIMEOUT * 2 + 30,
+        )
         task.status = "ready"
+    except asyncio.TimeoutError:
+        task.status = "failed"
+        task.error = (
+            f"整体超时（{SOLVE_TIMEOUT * 2 + 30:.0f}s）。"
+            "常见原因：容器无法访问 challenges.cloudflare.com，"
+            "或浏览器启动缓慢。请查看服务日志。"
+        )
     except CaptchaError as e:
         task.status = "failed"
         task.error = str(e)
@@ -387,6 +410,24 @@ async def _client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) ->
             pass
 
 
+async def _check_cloudflare() -> tuple[bool, str]:
+    """Verify the Turnstile script is reachable.
+
+    This is the failure that looks like a hang: the browser loads our page, the
+    script never arrives, and the widget's callback never fires. Checking at
+    startup turns a 150-second mystery into one line in the banner.
+    """
+    url = "https://challenges.cloudflare.com/turnstile/v0/api.js"
+    try:
+        async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
+            r = await client.get(url)
+        if r.status_code == 200 and len(r.content) > 1000:
+            return True, f"可访问（{len(r.content)} 字节）"
+        return False, f"异常响应 HTTP {r.status_code}，{len(r.content)} 字节"
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
+
+
 async def main() -> None:
     # Validate the CONFIGURED path, not just any browser on the box. Checking
     # find_browser("") instead let a wrong SOLVER_BROWSER_PATH start cleanly and
@@ -404,6 +445,13 @@ async def main() -> None:
     # a hard kill skips close(), and they accumulate (measured: 51 orphaned
     # directories after a series of test runs).
     swept = sweep_stale_profiles()
+
+    # Can we even reach Cloudflare? Without this the service starts happily and
+    # every task hangs, which is a slow and confusing way to learn the container
+    # has no route out. Warn rather than exit: a proxy-only network may still
+    # work for the browser even when this check fails.
+    cf_ok, cf_note = await _check_cloudflare()
+
     server = await asyncio.start_server(_client, _bind_host(HOST), PORT)
     # Report the sockets actually bound rather than the requested string: with
     # "dual" there are two, and with "::" only IPv6 is reachable — both worth
@@ -428,6 +476,11 @@ async def main() -> None:
     print(f"  并发上限  {MAX_CONCURRENT}（共用单个浏览器窗口）")
     if swept:
         print(f"  已清理    {swept} 个残留浏览器 profile")
+    if cf_ok:
+        print(f"  Cloudflare {cf_note}")
+    else:
+        print(f"  Cloudflare ⚠ 不可访问 —— {cf_note}")
+        print("             求解将会超时。请检查容器出网、DNS 或代理设置。")
     if API_KEY:
         print("  鉴权      clientKey 校验已开启")
     else:
