@@ -87,3 +87,39 @@ describe("设备指纹", () => {
     assert.equal(c.headers["User-Agent"], d.userAgent);
   });
 });
+
+describe("设备持久化", () => {
+  test("同一账号跨会话沿用同一台设备", async () => {
+    // Accounts must differ from each other but stay stable across their own
+    // sessions: an account that appears to hop machines on every login is as
+    // anomalous as a batch that all share one machine.
+    const { Store } = await import("../src/pool/store.mjs");
+    const { makeDevice, serializeDevice, restoreDevice } = await import("../src/pool/device.mjs");
+    const s = new Store(":memory:");
+    const a = s.createAccount({ email: "x@y.com", password: "p" });
+    const d = makeDevice();
+    s.updateAccount({ ...a, device: serializeDevice(d), status: a.status });
+
+    const back = restoreDevice(s.getAccount(a.id).device);
+    assert.equal(back.visitorId, d.visitorId);
+    assert.equal(back.userAgent, d.userAgent);
+    assert.equal(back.secChUa, d.secChUa);
+    assert.deepEqual(back.components, d.components);
+  });
+
+  test("device 为空 / 损坏时安全回退到新设备", async () => {
+    const { restoreDevice } = await import("../src/pool/device.mjs");
+    for (const bad of ["", null, undefined, "{bad json", '{"visitorId":"only-this"}', "[]"]) {
+      const d = restoreDevice(bad);
+      assert.match(d.visitorId, /^[0-9a-f]{20}$/, `未能回退: ${bad}`);
+      assert.ok(d.userAgent && d.secChUa && d.secChUaPlatform);
+    }
+  });
+
+  test("旧库升级后 accounts 表带上 device 列", async () => {
+    const { Store } = await import("../src/pool/store.mjs");
+    const s = new Store(":memory:");
+    const cols = new Set(s.db.prepare("PRAGMA table_info(accounts)").all().map((c) => c.name));
+    assert.ok(cols.has("device"), "缺少 device 列");
+  });
+});

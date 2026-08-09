@@ -24,6 +24,7 @@
  * that triggers rate limiting, and it also risks PoW challenges.
  */
 import { Status } from "./store.mjs";
+import { restoreDevice, serializeDevice } from "./device.mjs";
 import { ContextClient, isAccountDead } from "./contextai.mjs";
 import { mapLimit, sleep } from "../core/concurrency.mjs";
 import { createLogger } from "../core/logger.mjs";
@@ -71,8 +72,12 @@ export async function refreshOne(deps, account, { signal } = {}) {
   }
 
   const { proxy, dispatcher } = proxies.next();
+  // Reuse the device the account registered from. A fresh fingerprint on every
+  // refresh would make one account look like it hops machines constantly.
+  const device = restoreDevice(account.device);
   const mk = (cookies) => new ContextClient({
     dispatcher, cookies, powEnabled: config.powEnabled, captcha: config.captcha, signal,
+    device,
     proxyUrl: proxy?.url ?? "",
     // Gate every sign-in attempt, retries included.
     beforeAttempt: (step) => (step === "sign-in" ? spaceSignIn(signal) : undefined),
@@ -133,7 +138,11 @@ export async function refreshOne(deps, account, { signal } = {}) {
     await client.signIn(account.email, account.password);
     const credits = await client.checkCredits(account.org_id);
     account.session_cookies = client.sessionCookies();
-    store.updateAccount({ ...account, credits, status: account.status });
+    // Persist the device too: rows predating this column get one on first
+    // sign-in, and it must stick or the account keeps changing machines.
+    store.updateAccount({
+      ...account, credits, status: account.status, device: serializeDevice(device),
+    });
     proxies.report(proxy, true);
     return settle(credits);
   } catch (err) {

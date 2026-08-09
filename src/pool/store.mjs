@@ -176,6 +176,18 @@ export class Store {
     if (!columns.has("consecutive_failures")) {
       this.db.exec("ALTER TABLE proxies ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0");
     }
+
+    // Device fingerprint, stored as JSON. Persisted so an account keeps the
+    // machine it registered from: the upstream stamps X-Visitor-Id on every
+    // request, and an account whose device changes on each login is an anomaly
+    // in its own right. Empty for rows created before this column existed —
+    // those get a fresh device, which is the best we can do retroactively.
+    const acct = new Set(
+      this.db.prepare("PRAGMA table_info(accounts)").all().map((c) => c.name),
+    );
+    if (!acct.has("device")) {
+      this.db.exec("ALTER TABLE accounts ADD COLUMN device TEXT NOT NULL DEFAULT ''");
+    }
   }
 
   /** Subscribe to account mutations. Returns an unsubscribe function. */
@@ -255,14 +267,14 @@ export class Store {
         `UPDATE accounts SET
            email=?, password=?, name=?, user_id=?, session_token=?, session_cookies=?,
            org_id=?, workspace_id=?, agent_id=?, ctx_key=?, task_key=?, credits=?,
-           models=?, status=?, error=?, updated_at=datetime('now')
+           models=?, status=?, error=?, device=?, updated_at=datetime('now')
          WHERE id=?`,
       )
       .run(
         a.email, a.password, a.name ?? "", a.user_id ?? "", a.session_token ?? "",
         a.session_cookies ?? "", a.org_id ?? "", a.workspace_id ?? "", a.agent_id ?? "",
         a.ctx_key ?? "", a.task_key ?? "", a.credits ?? 0, a.models ?? "",
-        a.status, a.error ?? "", a.id,
+        a.status, a.error ?? "", a.device ?? "", a.id,
       );
     this._changed();
   }

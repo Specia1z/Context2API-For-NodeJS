@@ -30,6 +30,7 @@ import { EventEmitter } from "node:events";
 import { Status } from "./store.mjs";
 import { ContextClient, isTransient } from "./contextai.mjs";
 import { humanLocalPart } from "./names.mjs";
+import { serializeDevice } from "./device.mjs";
 import { Semaphore, sleep, retry } from "../core/concurrency.mjs";
 import { createLogger } from "../core/logger.mjs";
 
@@ -206,6 +207,9 @@ export async function registerOne(deps, { onStep = () => {}, signal } = {}) {
       user_id: user?.id ?? "",
       session_token: session?.token ?? "",
       session_cookies: client.sessionCookies(),
+      // Keep the device this account registered from. Re-logging in from a
+      // different machine every time is itself an anomaly.
+      device: serializeDevice(client.device),
       org_id: bs.orgId,
       workspace_id: bs.workspaceId,
       agent_id: bs.agentId,

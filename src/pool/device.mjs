@@ -127,3 +127,26 @@ export function makeDevice() {
     components: stable,
   };
 }
+
+/**
+ * Restore a device from its stored JSON, or mint a fresh one.
+ *
+ * Accounts created before devices were persisted have nothing stored, so they
+ * get a new one. That shifts their fingerprint once — unavoidable in
+ * retrospect — but it is stable from then on.
+ */
+export function restoreDevice(json) {
+  if (!json) return makeDevice();
+  try {
+    const d = JSON.parse(json);
+    // Guard a truncated or hand-edited row: a device missing its id or UA
+    // would send empty headers, which is worse than issuing a new device.
+    if (d?.visitorId && d?.userAgent && d?.secChUa && d?.secChUaPlatform) return d;
+  } catch { /* fall through to a fresh device */ }
+  return makeDevice();
+}
+
+/** Serialize for the `accounts.device` column. */
+export function serializeDevice(device) {
+  return JSON.stringify(device);
+}
