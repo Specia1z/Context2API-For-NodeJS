@@ -134,6 +134,9 @@ async function connect(wsUrl) {
 /** Exposed for the port-collision regression test. */
 export const __freePortForTest = freePort;
 
+/** Shared with captcha-session.mjs, which needs the same UA treatment. */
+export { headlessUa };
+
 /**
  * The UA to run headless under, with "HeadlessChrome" stripped.
  *

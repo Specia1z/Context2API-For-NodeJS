@@ -6,7 +6,7 @@
  * header), and a stub that returns canned objects can't catch a header being
  * dropped on the second attempt.
  */
-import { test } from "node:test";
+import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import { ContextClient, ApiError } from "../src/pool/contextai.mjs";
@@ -468,3 +468,46 @@ async function withStubbedSolve(mod, impl, fn) {
     mod.__setSolver(null);
   }
 }
+
+const { findBrowser: findBrowserForSession } = await import("../src/pool/captcha-browser.mjs");
+const HAS_BROWSER_FOR_SESSION = Boolean(findBrowserForSession(""));
+
+describe("求解会话复用", { skip: HAS_BROWSER_FOR_SESSION ? false : "本机无浏览器" }, () => {
+  test("同一会话可连续取得多个互不相同的令牌", async () => {
+    // Tokens are single-use — replaying one gives 403 VERIFICATION_FAILED — so
+    // registration must solve twice (sign-up, sign-in). Doing the second solve
+    // in a fresh browser timed out after 120s about 9 seconds after the first
+    // succeeded; one session solving twice took 3.7s then 2.7s, because the
+    // profile already carries Cloudflare's clearance state.
+    const { CaptchaSession } = await import("../src/pool/captcha-session.mjs");
+    const s = new CaptchaSession({
+      origin: "https://workspace.context.ai",
+      siteKey: "0x4AAAAAAEK81_bky6MwoH4U",
+      headless: true,
+      timeoutMs: 60_000,
+    });
+    try {
+      const a = await s.solve();
+      const b = await s.solve();
+      assert.ok(a.length > 100, "令牌过短");
+      assert.notEqual(a, b, "两次求解必须返回不同令牌");
+    } finally {
+      await s.close();
+    }
+  });
+
+  test("close() 释放浏览器进程", async () => {
+    const { CaptchaSession } = await import("../src/pool/captcha-session.mjs");
+    const s = new CaptchaSession({
+      origin: "https://workspace.context.ai",
+      siteKey: "0x4AAAAAAEK81_bky6MwoH4U",
+      headless: true, timeoutMs: 60_000,
+    });
+    await s.open();
+    assert.ok(s.child, "应持有子进程");
+    await s.close();
+    // Leaking one Chrome per account would exhaust the host during a batch.
+    assert.equal(s.child, null);
+    assert.equal(s.cdp, null);
+  });
+});

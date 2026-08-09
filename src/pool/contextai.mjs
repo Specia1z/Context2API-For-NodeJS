@@ -150,11 +150,17 @@ export class ContextClient {
      * changes on every request is its own anomaly.
      */
     device = null,
+    /**
+     * Optional CaptchaSession. Reuses one browser across solves, which is what
+     * makes the second (sign-in) token obtainable — see #solveCaptcha.
+     */
+    captchaSession = null,
   } = {}) {
     this.base = baseUrl.replace(/\/+$/, "");
     // One device per client, i.e. per account. Sharing a fingerprint across a
     // batch is precisely what makes the batch identifiable as one operator.
     this.device = device ?? makeDevice();
+    this.captchaSession = captchaSession;
     this.headers = baseHeaders(this.base, this.device);
     this.dispatcher = dispatcher;
     this.cookies = cookies;
@@ -197,6 +203,18 @@ export class ContextClient {
     this.onEvent?.("captcha", { mode, step });
     const solveStart = Date.now();
     try {
+      // A caller-supplied session keeps one browser open across solves.
+      // Registration needs two tokens (sign-up, sign-in) and tokens are
+      // single-use, so the second must be solved fresh — and doing that in a
+      // NEW browser is what failed: measured, the second launch timed out after
+      // 120s about 9 seconds after the first succeeded, while one browser
+      // solving twice took 3.7s then 2.7s. The profile already holds
+      // Cloudflare's clearance state.
+      if (this.captchaSession && mode === "browser") {
+        const token = await this.captchaSession.solve();
+        this.onEvent?.("captcha-ok", { ms: Date.now() - solveStart, reused: true });
+        return token;
+      }
       const token = await solveCaptcha({
         mode,
         apiKey: cfg.apiKey,

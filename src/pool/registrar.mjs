@@ -32,6 +32,7 @@ import { ContextClient, isTransient } from "./contextai.mjs";
 import { humanIdentity } from "./names.mjs";
 import { serializeDevice, makeDevice } from "./device.mjs";
 import { computeRealFingerprint } from "./fingerprint.mjs";
+import { CaptchaSession } from "./captcha-session.mjs";
 import { Semaphore, sleep, retry } from "../core/concurrency.mjs";
 import { createLogger } from "../core/logger.mjs";
 
@@ -260,9 +261,30 @@ export async function registerOne(deps, { onStep = () => {}, onNote = () => {}, 
     synthetic: !realFp,
   });
 
+  // One browser for all of this account's solves.
+  //
+  // Tokens are single-use — replaying one returns
+  // `403 {"code":"VERIFICATION_FAILED"}` — so sign-up and sign-in each need
+  // their own. Solving the second in a FRESH browser is what was failing:
+  // measured, that launch timed out after 120s roughly 9 seconds after the
+  // first succeeded, widget rendered but callback never firing. One session
+  // solving twice took 3.7s then 2.7s, because the profile already carries
+  // Cloudflare's clearance state.
+  const captchaSession = config.captcha?.mode === "browser"
+    ? new CaptchaSession({
+      origin: config.baseUrl || "https://workspace.context.ai",
+      siteKey: config.captcha.siteKey,
+      headless: config.captcha.headless ?? true,
+      browserPath: config.captcha.browserPath ?? "",
+      timeoutMs: config.captcha.timeoutMs ?? 90_000,
+      signal,
+    })
+    : null;
+
   const client = new ContextClient({
     dispatcher,
     device,
+    captchaSession,
     powEnabled: config.powEnabled,
     captcha: config.captcha,
     // Browser-mode solving needs the proxy as a URL for --proxy-server; the
@@ -345,6 +367,10 @@ export async function registerOne(deps, { onStep = () => {}, onNote = () => {}, 
     // starve the rotation.
     proxies.report(proxy, !isTransient(err));
     throw fail(err.step ?? "register", err);
+  } finally {
+    // Must run on every path: the session owns a Chrome process, and leaking
+    // one per account would exhaust the host during a batch.
+    if (captchaSession) await captchaSession.close().catch(() => {});
   }
 }
 
